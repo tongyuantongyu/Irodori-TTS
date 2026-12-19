@@ -223,6 +223,28 @@ class RuntimeTests(unittest.TestCase):
             InferenceRuntime._pin_for_upload(module)
         self.assertEqual(module.weight.data_ptr(), original_storage)
 
+    def test_fp32_codec_preserves_continuation_when_model_uses_half(self):
+        runtime = object.__new__(InferenceRuntime)
+        runtime._model_dtype = torch.half
+        runtime.model_cfg = SimpleNamespace(latent_dim=4)
+        runtime.defaults = SimpleNamespace(max_prefix_frames=25, max_clip_frames=100, min_frames=1)
+        seen = []
+
+        def decode(z):
+            seen.append(z)
+            return z[:, :, :1].transpose(1, 2)
+
+        runtime.codec = SimpleNamespace(
+            dtype=torch.float32, decode_latent=decode, decode_hop_length=1, decode_sample_rate=25
+        )
+        plan = SimpleNamespace(req=SamplingRequest(text="hello"), max_seconds=5)
+        history = torch.full((7, 4), 1.0001)
+        with patch("irodori_tts.inference_runtime.load_continuation_latent", return_value=history):
+            plan.history_latent, _ = runtime._load_history(plan)
+        out = runtime._decode(plan, torch.ones(2, 3, 4, dtype=torch.half))
+        self.assertEqual(out.shape, (2, 1, 3))
+        torch.testing.assert_close(seen[0][:, :7], history.expand(2, -1, -1), atol=0, rtol=0)
+
     def test_continuation_and_duration_inputs_of_a_request(self):
         class Tokens:
             pad_token_id = 0
@@ -294,6 +316,22 @@ class RuntimeTests(unittest.TestCase):
             )
             self.assertEqual(progress, [(0, 1), (1, 1)])
             self.assertEqual(result.audio.shape, (1, 50))
+            with (
+                patch.object(runtime.model, "inference_plan", object(), create=True),
+                patch.object(runtime.model, "set_encoder_graphs", create=True),
+                patch.object(
+                    runtime.model, "encode_conditions", wraps=runtime.model.encode_conditions
+                ) as encode,
+                patch.object(runtime.model, "encode_text", wraps=runtime.model.encode_text) as text,
+            ):
+                replay = runtime.synthesize(req)
+                torch.testing.assert_close(replay.audio, result.audio)
+                self.assertEqual(encode.call_count, 1)
+                self.assertEqual([args.args[0].size(1) for args in text.call_args_list], [2, 4])
+                short = replace(req, original_text=None, continuation_latent=None)
+                runtime.synthesize(short)
+                self.assertEqual(encode.call_count, 2)
+                self.assertEqual(text.call_count, 3)
             # The predicted length is the one synthesis uses: 25 frames of 2 samples at
             # 50 Hz, then the same scale and bounds.
             self.assertEqual(runtime.predict_seconds(req), 1.0)

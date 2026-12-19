@@ -7,6 +7,7 @@ at its own, lower sample rate."""
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -136,7 +137,12 @@ class DACVAECodec:
         deterministic_encode: bool = True,
         deterministic_decode: bool = True,
         normalize_db: float | None = -16.0,
+        decoder_fp32_accum: bool = True,
     ) -> DACVAECodec:
+        if dtype == torch.half and not str(repo_id).strip().endswith(".safetensors"):
+            raise ValueError(
+                "Optimized codec inference requires an exported codec.safetensors file. Run python -m quantization.export first."
+            )
         # Prefer installed package; fallback to local clone at ../dacvae.
         try:
             from dacvae import DACVAE
@@ -149,7 +155,11 @@ class DACVAECodec:
         location = str(repo_id).strip()
         if location.startswith("hf://"):
             location = location[len("hf://") :]
-        if not Path(location).exists() and "/" in location and not location.endswith(".pth"):
+        if (
+            not Path(location).exists()
+            and "/" in location
+            and not location.endswith((".pth", ".safetensors"))
+        ):
             try:
                 location = hf_hub_download(repo_id=location, filename="weights.pth")
                 print(f"[codec] dacvae: hf://{repo_id} -> {location}", flush=True)
@@ -157,13 +167,28 @@ class DACVAECodec:
                 # Let DACVAE.load surface a clearer error if this is not a valid path/repo.
                 pass
 
-        fast_decoder = _read_fast_decoder_file(location)
-        if fast_decoder is None:
+        packed = location.endswith(".safetensors")
+        fast_decoder = None if packed else _read_fast_decoder_file(location)
+        if packed:
+            if dtype != torch.half:
+                raise ValueError(
+                    "Select the exported codec precision for this optimized checkpoint"
+                )
+            from .opt_inference.weights import load_codec
+
+            model = load_codec(
+                DACVAE,
+                location,
+                "fp16",
+                device,
+                decoder_fp32_accum=decoder_fp32_accum,
+            )
+        elif fast_decoder is None:
             model = DACVAE.load(location)
         else:
             model = _build_fast_decoder_model(DACVAE, fast_decoder)
         model = model.eval().to(device)
-        if dtype is not None:
+        if dtype is not None and not packed:
             # Reduced precision costs the LFM decoder far more accuracy than the DACVAE
             # decoder, and it is small: it stays in float32.
             float32_decoder = model.decoder if fast_decoder is not None else None
@@ -294,7 +319,15 @@ class DACVAECodec:
         if waveform.shape[1] != 1:
             waveform = waveform.mean(dim=1, keepdim=True)
         if sample_rate != self.sample_rate:
-            waveform = torchaudio.functional.resample(waveform, sample_rate, self.sample_rate)
+            if self.dtype == torch.half:
+                from scipy.signal import resample_poly
+
+                data = resample_poly(
+                    waveform.detach().cpu().numpy(), self.sample_rate, sample_rate, axis=-1
+                )
+                waveform = torch.from_numpy(data)
+            else:
+                waveform = torchaudio.functional.resample(waveform, sample_rate, self.sample_rate)
 
         if normalize_db is _CODEC_DEFAULT:
             effective_normalize_db = self.normalize_db
@@ -313,7 +346,11 @@ class DACVAECodec:
             # Keep behavior deterministic per utterance by normalizing each waveform independently.
             processed: list[torch.Tensor] = []
             for wav in waveform.squeeze(1):
-                if effective_normalize_db is not None:
+                if effective_normalize_db is not None and self.dtype == torch.half:
+                    from .opt_inference.plan import normalize_waveform
+
+                    wav = normalize_waveform(wav, self.sample_rate, effective_normalize_db)
+                elif effective_normalize_db is not None:
                     wav = self._normalize_loudness(
                         wav, sample_rate=self.sample_rate, target_db=effective_normalize_db
                     )
@@ -324,8 +361,8 @@ class DACVAECodec:
                         f"got shape={tuple(wav.shape)}"
                     )
                 if effective_ensure_max:
-                    peak = wav.abs().max()
-                    if torch.isfinite(peak) and peak > 1.0:
+                    peak = wav.abs().max().item()
+                    if math.isfinite(peak) and peak > 1.0:
                         wav = wav * (1.0 / float(peak))
                 processed.append(wav)
             waveform = torch.stack(processed, dim=0).unsqueeze(1)

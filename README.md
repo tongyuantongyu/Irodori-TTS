@@ -157,6 +157,9 @@ This section shows what the model can be asked to do. The
 how to choose reference audio and how to adjust the guidance; every option is described in
 [docs/parameters.md](docs/parameters.md#inference-runtimekey-samplingrequest-and-inferpy-options).
 
+For v5 Small RF on NVIDIA GPUs, see [optimized CUDA inference](docs/inference.md#optimized-cuda-inference)
+and the [weight export guide](quantization/README.md). Choose FP16 on SM80 or newer. The model and codec can use different precisions.
+
 ### Choosing the voice
 
 A request takes its voice from at most one source:
@@ -273,7 +276,11 @@ one variant per subfolder.
 
 ```python
 from irodori_tts.inference_runtime import (
-    InferenceRuntime, RuntimeKey, SamplingRequest, download_hf_checkpoint, save_wav,
+    InferenceRuntime,
+    RuntimeKey,
+    SamplingRequest,
+    download_hf_checkpoint,
+    save_wav,
 )
 
 checkpoint = download_hf_checkpoint("Aratako/Irodori-TTS-v5-Small")
@@ -332,6 +339,7 @@ Irodori-TTS/
 ├── quantize_checkpoint.py                # torchao quantization of an exported checkpoint
 ├── AGENTS.md                             # Guide for contributors and coding agents
 │
+├── quantization/               # Offline calibration and weight export
 ├── configs/
 │   ├── train_v5_small.yaml                    # Phase 1: RF model
 │   ├── train_v5_small_duration.yaml           # Phase 2: Duration Predictor
@@ -351,6 +359,7 @@ Irodori-TTS/
 ├── skills/irodori-tts/         # Agent skill: writing inputs for the model
 │
 ├── irodori_tts/                # Core library
+│   ├── opt_inference/          # Optimized CUDA model, sampler and kernels
 │   ├── config.py               # ModelConfig, TrainConfig, SamplingConfig
 │   ├── model.py                # TextToLatentRFDiT: joint attention, diffusion blocks
 │   ├── encoders.py             # Pretrained backbones, projectors, latent encoders

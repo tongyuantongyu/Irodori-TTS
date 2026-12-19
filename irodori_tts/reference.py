@@ -198,7 +198,7 @@ def load_continuation_latent(
         wav, sr = load_audio(req.continuation_wav)
         latent = codec.encode_waveform(wav, sample_rate=sr)[0].cpu()
     else:
-        return torch.empty(0, latent_dim)
+        return torch.empty(0, latent_dim, dtype=getattr(codec, "dtype", None))
     if len(latent) == 0:
         raise ValueError("Continuation audio is empty")
     return latent

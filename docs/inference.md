@@ -450,9 +450,190 @@ rarely help beyond the default.
   result.
 
 For faster RF inference on an NVIDIA GPU, try `--rf-cuda-graph` with `--show-timings`.
-This replays the velocity network at successive sampling steps. Capture takes place inside
-each request, so compare the full synthesis time for the text and step count you use.
+This replays the velocity network at successive sampling steps. Compare the full
+synthesis time for the text and step count you use, including capture for new shapes.
 Graph capture uses additional GPU memory and is intended for a single active inference.
+
+## Optimized CUDA inference
+
+Use the full v5 Small RF model and the full 48 kHz Semantic-DACVAE-Japanese-32dim
+codec. Choose model and codec precision independently in the CLI or Gradio.
+FP32 and BF16 use the standard implementations. Merge LoRA adapters before
+export and disable low-VRAM mode for the optimized model.
+
+| Precision | Hardware | Computation |
+| --- | --- | --- |
+| `fp16` | NVIDIA SM80 or newer | FP16 model and full codec |
+
+The optimized paths need CUDA PyTorch and Triton.
+With CUTLASS DSL and TVM FFI installed, FP16 inference can use CuTe DSL for
+buffered Q/K normalization and RoPE, SwiGLU, gated residual RMSNorm with
+modulation and the 768-channel Snake activation. SM12x adds a double-buffered
+FP16 DiT attention kernel. Triton covers
+the same operations when CuTe DSL is unavailable. The [GPU profile](tuning.md#rule-format)
+can pin the attention backend when comparing fixed-seed output.
+
+### Load optimized weights
+
+Follow the [export guide](../quantization/README.md) to create a separate
+directory per precision. Each exported component loads without its source
+checkpoint or calibration files. Match each precision flag to its file.
+
+```powershell
+python infer.py --checkpoint ../opt_weights/fp16/model.safetensors --codec-repo ../opt_weights/fp16/codec.safetensors --model-precision fp16 --codec-precision fp16 --rf-cuda-graph --text "明日の会議は、十時からに変更になりました。" --output-wav outputs/example.wav
+```
+
+In Gradio use **Checkpoint** and **Codec** for the two files. To compare model
+precisions, keep the codec path, codec precision, seed, prompt, reference,
+duration, sampling options and graph setting fixed. To isolate the decoder,
+keep the model fixed and omit reference and continuation audio or supply the
+same precomputed latents.
+
+FP16 requires the exported model and codec files. Select FP32 or BF16 for
+the original checkpoints.
+The fast LFM decoder uses the standard FP32 or BF16 codec setting.
+
+### Autotuning
+
+The default `IRODORI_AUTOTUNE=auto` checks the [GPU profiles](../irodori_tts/opt_inference/profiles)
+for each operation. The desktop RTX 5080 profile covers the supported shapes
+and skips benchmarks. CUDA Graph capture and first-use compilation still take
+time. Unmatched shapes use cached measurements or benchmark legal candidates
+during warmup, outside graph capture. Different reductions can change rounding.
+
+Set options before starting the process. Use `IRODORI_AUTOTUNE=on` to bypass
+profile preferences and benchmark uncached shapes, or `off` to use profile
+choices and fixed fallbacks. Measurements persist in
+`~/.cache/irodori/tuning.sqlite3`. Set `IRODORI_TUNING_CACHE` to a fresh path
+to repeat the search. Multiple processes can share the database. Entries
+include GPU identity, platform, Torch, CUDA, Triton, CUTLASS DSL versions,
+kernel revision, operation, dimensions and candidates.
+
+See [adding a GPU profile](tuning.md) to export and test measurements.
+
+### Execution and precision controls
+
+The runtime selects [`OptimizedModel`](../irodori_tts/opt_inference/model.py)
+and its [sampler](../irodori_tts/opt_inference/rf.py) for the FP16 CUDA mode.
+The standard model remains independent of the optimized kernels. Token
+encoding and the speaker and continuation encoders use FP16. Reference WAV
+latents are cached across compatible requests.
+
+With automatic duration, the optimized sampler reuses the text, speaker and
+caption states from length prediction within the same request. For a continuation
+with an earlier transcript, the predictor reads the new words alone and the
+sampler encodes the full transcript. Batches mixing automatic and manual
+lengths encode their conditions together for sampling.
+
+Optimized inference uses the FP16 [duration predictor](../irodori_tts/opt_inference/duration.py).
+It fuses tag processing, conditioning projections, normalization and frame
+summation for v5 Small inputs up to 1024 tokens. Other shapes use the eager
+predictor. The fixed reduction order can change the rounded length by a frame
+(40 ms). The first use allocates about 43.5 MiB for joined FP16 projections.
+With `--rf-cuda-graph`, it also caches up to four predictor graphs by batch
+size and text length rounded up to a multiple of 32 tokens.
+
+With `--rf-cuda-graph` and cached context, independent guidance and the Euler
+update run in one kernel that reads the graph output directly. Alternating
+guidance, temporal score rescaling, partial-batch tag guidance and speaker KV
+scaling use the general update.
+
+The optimized runtime serializes requests and shares one CUDA graph memory
+pool per model across the encoders, duration predictor, context projections
+and velocity network. The sampler keeps up to 16 velocity graphs and evicts
+the least recently used first. With cached context and no speaker K/V scaling,
+it rounds target frames and context positions up independently to multiples
+of 32. For example, outputs from 353 through 384 frames can reuse a graph
+when the other settings match. The sampler discards
+padding before the Euler update. Noise generation and waveform decoding use
+the requested length.
+
+Each active guidance branch has its own input, mask and K/V storage.
+Compatible buckets reuse that storage across requests. On first use the
+runtime reserves space for up to 1,504 target frames (the 60 s limit rounded
+up) and at least 128 context positions, subject to the K/V memory budget.
+This can cost more memory for a single short prompt. A larger batch or
+context that outgrows the buffers requires fresh captures for that branch.
+Large batches requiring over 384 MiB of FP16 target K/V use exact target
+lengths and concatenate K/V during sampling.
+
+A new bucket needs a capture on first use. Reusing a bucket can add some
+work for padded rows. The decoder can still compile kernels for a new
+length even when sampling reuses a graph.
+
+The decoder fuses dilated convolutions with Snake and pointwise projections
+with residual additions. **Decoder FP32 accumulation** is enabled by default
+(`decoder_fp32_accum=True`). It reduces rounding noise around 12 kHz in the
+first three upsampling stages and the 96-channel FP16 residual stage while
+keeping activation buffers in FP16. Use `--no-decoder-fp32-accum` to disable
+these extra FP32 accumulators. The final 96-channel upsampling stage always
+accumulates in FP32.
+
+### RTX 5080 inference timings
+
+The table reports median milliseconds for batch size one with the v5 Small
+checkpoint and full 48 kHz decoder. Each row uses the same precision setting
+for the model and codec. RF includes condition encoding and 40 Euler steps.
+Total measures synthesis through CPU waveform delivery, including tokenization
+and excluding model loading and file I/O. Each column has its own median.
+
+| Mode | 15 s RF | 15 s decoder | 15 s total | 30 s RF | 30 s decoder | 30 s total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original FP32 | 1074.91 | 89.29 | 1165.05 | 1827.55 | 163.89 | 1992.38 |
+| Original BF16 | 556.15 | 45.86 | 602.95 | 790.79 | 92.78 | 885.11 |
+| Fast FP16 | 105.80 | 19.08 | 126.08 | 211.03 | 38.59 | 251.45 |
+
+`profile_sm120.py` uses a fixed Japanese prompt per length, a style caption,
+seed 42, no reference audio and no tail trimming. Each process warmed each
+shape three times before 15 timed calls for the original models and seven for
+the optimized models. CUDA Graphs were enabled throughout.
+The original runs used the package from commit `883a3ae`, which captures
+velocity graphs per request. Optimized CUDA inference reuses graphs across matching requests.
+The optimized timings were collected using the original checkpoints, with weight packing completed before measurement.
+
+To measure repeated synthesis with the exported weights, run the following
+from the repository root in PowerShell.
+
+```powershell
+$env:OMP_NUM_THREADS = "3"
+foreach ($mode in "fp16") {
+    python profile_sm120.py --packed-dir ../opt_weights --runs 7 --model-precision $mode --codec-precision $mode
+}
+```
+
+For the original baselines, run the same driver against the archived Python
+package. The `runtime` line should point into the ZIP file, show the requested
+dtype twice and report `optimized False`.
+
+```powershell
+$env:OMP_NUM_THREADS = "3"
+$archive = Join-Path $env:TEMP "irodori-883a3ae.zip"
+git archive --format=zip --output=$archive 883a3ae irodori_tts
+$previousPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = $archive
+    foreach ($mode in "fp32", "bf16") {
+        python -P profile_sm120.py --runs 15 --model-precision $mode --codec-precision $mode
+    }
+} finally {
+    $env:PYTHONPATH = $previousPath
+}
+```
+
+### Profiling
+
+Run `python profile_sm120.py --runs 11` from the repository root to time
+the 15- and 30-second examples. Add `--packed-dir ../opt_weights` for direct
+loading. The script warms
+each shape three times and reports median latency through CPU waveform delivery.
+For a single warmed request under Nsight Systems, select one length and enable
+CUDA graph node tracing. For example, with `nsys` and the environment on PATH, run
+
+```powershell
+nsys profile -t cuda,nvtx --cuda-graph-trace=node --sample=none --cpuctxsw=none `
+  -c cudaProfilerApi --capture-range-end=stop --export=sqlite -o fp16_30 `
+  python -u profile_sm120.py --seconds 30 --capture
+```
 
 ## Fast decoder
 

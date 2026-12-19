@@ -105,6 +105,27 @@ class GradioAppTests(unittest.TestCase):
         self.assertLessEqual(settable, set(self.controls))
         self.assertLessEqual(set(gradio_app.KEY_FIELDS), set(self.controls))
 
+    def test_independent_model_and_codec_precisions(self):
+        with patch.object(
+            gradio_app,
+            "list_available_runtime_precisions",
+            return_value=["fp32", "bf16", "fp16"],
+        ):
+            for model, codec in (("fp16", "fp32"), ("fp32", "fp16")):
+                with self.subTest(model=model, codec=codec):
+                    opts = gradio_app.build_parser().parse_args(
+                        ["--model-precision", model, "--codec-precision", codec]
+                    )
+                    _, controls = gradio_app.build_ui(
+                        model_precision=opts.model_precision, codec_precision=opts.codec_precision
+                    )
+                    key = build_runtime_key(
+                        {name: c.value for name, c in controls.items()},
+                        checkpoint_path="model.safetensors",
+                    )
+                    self.assertEqual((key.model_precision, key.codec_precision), (model, codec))
+                    self.assertTrue(controls["rf_cuda_graph"].value)
+
     def test_parser_defaults_and_no_abbreviations(self):
         args = gradio_app.build_parser().parse_args([])
         self.assertEqual(args.checkpoint, gradio_app.DEFAULT_HF_CHECKPOINT)

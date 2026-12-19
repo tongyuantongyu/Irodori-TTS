@@ -18,6 +18,7 @@ from typing import Any
 
 import torch
 
+from .conditions import Conditions
 from .guidance import DEFAULT_TAG_SCALE, CfgGuidance
 from .text_normalization import normalize_text, tag_dropout_text
 
@@ -333,6 +334,7 @@ class RequestPlan:
     history_latent: torch.Tensor | None = None
     target_frames: int = 0
     target_samples: int = 0
+    duration_conditions: Conditions | None = None
 
 
 def check_condition_inputs(req: SamplingRequest) -> None:

@@ -150,4 +150,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.setuptools.packages.find]
-include = ["irodori_tts*"]
+include = ["irodori_tts*", "quantization*"]
+
+[tool.setuptools.package-data]
+"irodori_tts.opt_inference" = ["profiles/*.json"]

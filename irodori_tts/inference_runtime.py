@@ -24,7 +24,7 @@ import secrets
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import torch
@@ -39,9 +39,12 @@ from .checkpoint import (
     meanflow_supports_voice_caption,
 )
 from .codec import FRAMES_PER_SECOND, DACVAECodec
+from .conditions import Conditions
 from .config import ModelConfig
 from .dataset import pad_latents
 from .devices import (
+    CODEC_PRECISIONS,
+    MODEL_PRECISIONS,
     default_runtime_device,
     elapsed_seconds,
     list_available_runtime_devices,
@@ -111,7 +114,7 @@ class RuntimeKey:
 
     ``checkpoint`` is a local ``.safetensors`` or ``.pt`` path (see
     :func:`download_hf_checkpoint` for a Hugging Face source). Devices are names such as
-    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``; precisions are ``fp32`` or ``bf16``.
+    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``. CUDA adds FP16 on SM80+.
     """
 
     checkpoint: str
@@ -127,6 +130,7 @@ class RuntimeKey:
     split_rare_tokens: bool = False
     low_vram: bool = False
     pin_memory: bool = True
+    decoder_fp32_accum: bool = True
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -222,9 +226,26 @@ class InferenceRuntime:
         codec_device = resolve_runtime_device(key.codec_device)
         if key.low_vram and model_device.type != "cuda" and codec_device.type != "cuda":
             raise ValueError("low_vram requires a CUDA model or codec device")
+        if key.model_precision.strip().lower() not in MODEL_PRECISIONS:
+            raise ValueError(f"model_precision must be one of {MODEL_PRECISIONS}")
         model_dtype = resolve_runtime_dtype(precision=key.model_precision, device=model_device)
         codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
+        codec_mode = key.codec_precision.strip().lower()
+        if codec_mode not in CODEC_PRECISIONS:
+            raise ValueError(f"codec_precision must be one of {CODEC_PRECISIONS}")
+        if model_dtype == torch.half and key.low_vram:
+            raise ValueError("Optimized model inference requires low_vram disabled")
 
+        if model_dtype == torch.half:
+            from .checkpoint import read_safetensors_metadata
+            from .opt_inference.weights import check_header
+
+            metadata = (
+                read_safetensors_metadata(key.checkpoint)
+                if str(key.checkpoint).endswith(".safetensors")
+                else {}
+            )
+            check_header(metadata, "model", key.model_precision.strip().lower())
         checkpoint = load_checkpoint(key.checkpoint)
         offload_model = key.low_vram and model_device.type == "cuda"
         if (
@@ -245,8 +266,21 @@ class InferenceRuntime:
                 }
             )
         load_device = torch.device("cpu") if offload_model else model_device
-        model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
-        model.eval()
+        if model_dtype == torch.half:
+            from .opt_inference.weights import load_model
+
+            model = load_model(
+                checkpoint,
+                key.model_precision.strip().lower(),
+                model_device,
+            )
+        else:
+            if any(k.startswith("_packed.") for k in checkpoint.state):
+                raise ValueError(
+                    "Select the exported model precision for this optimized checkpoint"
+                )
+            model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
+            model.eval()
         model_cfg = model.cfg
         tokenizer = load_tokenizer(key.checkpoint, model_cfg)
         codec = DACVAECodec.load(
@@ -255,6 +289,7 @@ class InferenceRuntime:
             dtype=codec_dtype,
             deterministic_encode=bool(key.codec_deterministic_encode),
             deterministic_decode=bool(key.codec_deterministic_decode),
+            decoder_fp32_accum=key.decoder_fp32_accum,
         )
         if model_cfg.latent_dim != codec.latent_dim:
             raise ValueError(
@@ -392,6 +427,8 @@ class InferenceRuntime:
             resolved_path = self._resolve_lora_adapter_path(req.lora_adapter_dir)
             if resolved_path is None:
                 return self._without_lora_adapter(messages=messages, log_fn=log_fn)
+            if hasattr(self.model, "inference_plan"):
+                raise ValueError("Merge LoRA weights before loading the optimized inference plan")
             self._activate_lora_adapter(resolved_path, messages=messages, log_fn=log_fn)
             return nullcontext()
         finally:
@@ -635,15 +672,28 @@ class InferenceRuntime:
         ``include_untagged_text`` also encodes the transcript without its annotation tags,
         for the tag-drop branch of the batch's guidance.
         """
-        new_text_ids, new_text_mask = self._tokenize_new_text(plan, log_fn=log_fn)
+        optimized = hasattr(self.model, "inference_plan")
+        if optimized:
+            self.model.set_encoder_graphs(plan.req.rf_cuda_graph)
+        reuse_text = optimized and plan.manual_seconds is None and not plan.req.original_text
+        if not reuse_text:
+            new_text_ids, new_text_mask = self._tokenize_new_text(plan, log_fn=log_fn)
         speaker = self._load_speaker(plan, log_fn=log_fn)
         plan.history_latent, elapsed_frames = self._load_history(plan)
+        if reuse_text:
+            start = start_timer(self.model_device)
         plan.condition_batch = self._build_condition_batch(
             plan,
             speaker,
             elapsed_frames=elapsed_frames,
             include_untagged_text=include_untagged_text,
         )
+        if reuse_text:
+            new_text_ids = plan.condition_batch["text_ids"]
+            new_text_mask = plan.condition_batch["text_mask"]
+            _record_stage(
+                [plan], "tokenize_text", elapsed_seconds(start, self.model_device), log_fn
+            )
         plan.target_frames, plan.target_samples = self._resolve_target_length(
             plan, new_text_ids, new_text_mask, log_fn=log_fn
         )
@@ -789,6 +839,7 @@ class InferenceRuntime:
         preceding = load_continuation_latent(
             plan.req, self.codec, latent_dim=self.model_cfg.latent_dim
         )
+        # The decoder needs the original context even when the model uses fewer bits.
         history = preceding[-self.defaults.max_prefix_frames :]
         if len(history):
             room = self.defaults.max_clip_frames - self.defaults.min_frames
@@ -825,7 +876,7 @@ class InferenceRuntime:
             batch.update(
                 speaker_state_override=speaker["speaker_state"],
                 speaker_mask_override=speaker["speaker_mask"],
-                ref_latent=torch.zeros(rows, 1, self.model_cfg.latent_dim),
+                ref_latent=torch.zeros(rows, 1, self.model_cfg.latent_dim, dtype=self._model_dtype),
                 ref_mask=torch.zeros(rows, 1, dtype=torch.bool),
             )
         else:
@@ -900,8 +951,16 @@ class InferenceRuntime:
             "text_mask": new_text_mask,
         }
         self._use_weights("model")
-        log_frames = self.model.duration_from_batch(duration_batch)
-        predicted_frames = torch.expm1(log_frames).float().mean().item()
+        if hasattr(self.model, "inference_plan"):
+            plan.duration_conditions = self.model.encode_conditions(
+                duration_batch, include_prefix=False
+            )
+            log_frames = self.model.duration_log_frames(
+                plan.duration_conditions.drop_rows(duration_batch), new_text_ids
+            )
+        else:
+            log_frames = self.model.duration_from_batch(duration_batch)
+        predicted_frames = torch.expm1(log_frames).mean().item()
         min_frames = max(
             1, math.ceil(plan.min_seconds * self.codec.decode_sample_rate / hop_length)
         )
@@ -925,6 +984,28 @@ class InferenceRuntime:
         return target_frames, target_samples
 
     # -------------------------------------------------------------------- 3. generating
+
+    def _reuse_duration_conditions(self, plans: Sequence[RequestPlan]) -> Conditions | None:
+        if any(plan.duration_conditions is None for plan in plans):
+            return None
+        parts = []
+        for plan in plans:
+            conditions = plan.duration_conditions
+            if plan.req.original_text:
+                # Duration sees the new text alone. Only the sampler reads the
+                # preceding transcript, while the speaker and captions match.
+                batch = plan.condition_batch
+                text = self.model.encode_text(batch["text_ids"], batch["text_mask"])
+                conditions = replace(conditions, text=text, text_mask=batch["text_mask"])
+            parts.append(conditions)
+        if len(parts) == 1:
+            return parts[0]
+        return Conditions(
+            **{
+                field.name: _right_pad_cat([getattr(part, field.name) for part in parts])
+                for field in fields(Conditions)
+            }
+        )
 
     def _generate(
         self,
@@ -954,6 +1035,7 @@ class InferenceRuntime:
             self.model,
             batch,
             [plan.target_frames for plan in plans for _ in range(plan.num_candidates)],
+            encoded_conditions=self._reuse_duration_conditions(plans),
             max_prefix_frames=self.defaults.max_prefix_frames,
             max_clip_frames=self.defaults.max_clip_frames,
             num_steps=first.num_steps,
@@ -1037,7 +1119,11 @@ class InferenceRuntime:
             return self.codec.decode_latent(latents).cpu()
         # Decode a continuation with one second of its history as left context,
         # then drop that context from the output.
-        context = history[-FRAMES_PER_SECOND:].to(latents)[None].expand(latents.shape[0], -1, -1)
+        context = (
+            history[-FRAMES_PER_SECOND:]
+            .to(device=latents.device, dtype=getattr(self.codec, "dtype", latents.dtype))[None]
+            .expand(latents.shape[0], -1, -1)
+        )
         decoded = self.codec.decode_latent(torch.cat((context, latents), 1)).cpu()
         return decoded[:, :, context.shape[1] * self._hop_length :]
 

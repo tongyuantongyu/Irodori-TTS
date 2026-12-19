@@ -341,7 +341,10 @@ without an option.
 
 ```python
 from irodori_tts.inference_runtime import (
-    InferenceRuntime, RuntimeKey, SamplingRequest, save_wav,
+    InferenceRuntime,
+    RuntimeKey,
+    SamplingRequest,
+    save_wav,
 )
 
 runtime = InferenceRuntime.from_key(
@@ -377,11 +380,12 @@ reports that in the result's `messages`.
 | `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder` has the same encoder with a smaller decoder that writes 24 kHz audio; see [Fast decoder](inference.md#fast-decoder). |
-| `model_precision` | `--model-precision` | `fp32` | `fp32` or `bf16` (CUDA and XPU only). For a quantized checkpoint this sets the layers that are not quantized. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA or XPU), or [optimized CUDA inference](inference.md#optimized-cuda-inference) with `fp16` (SM80+) for v5 Small RF. Match the precision of an exported file. |
 | `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `pin_memory` | `--pin-memory` / `--no-pin-memory` | `True` | Use page-locked system RAM for faster CUDA transfers of ordinary (non-quantized) weights in low-VRAM mode. Disable to reduce host memory use. Has no effect without `--low-vram`. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
-| `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. The decoder of a fast-decoder codec runs in `fp32` either way. |
+| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16`, or [optimized CUDA inference](inference.md#optimized-cuda-inference) with `fp16` for full DACVAE. The fast decoder requires `fp32` or `bf16` and runs its decoder in `fp32`. |
+| `decoder_fp32_accum` | `--[no-]decoder-fp32-accum` | `True` | Use FP32 accumulation in sensitive optimized decoder convolutions. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
 | `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
@@ -436,7 +440,7 @@ reports that in the result's `messages`.
 | `seed` | `--seed` | `None` | Seed of the initial noise; `None` draws a random one (reported as `used_seed`). Candidate `i` uses `seed + 100000 * i`. |
 | `num_candidates` | `--num-candidates` | `1` | Number of candidates generated in one batched pass. |
 | `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
-| `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `False` | Replay RF velocity evaluations on NVIDIA CUDA. Graphs are captured per request and CFG branch, adding setup time and GPU memory. Use with one active CUDA inference at a time. Other devices and MeanFlow use the ordinary sampler. |
+| `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `False` | Replay RF velocity evaluations on NVIDIA CUDA. Optimized CUDA modes also capture text encoders and reuse compatible graphs across requests. Graphs add setup time and GPU memory. Use with one active CUDA inference at a time. Other devices and MeanFlow use the ordinary sampler. |
 | `t_schedule_mode` | `--t-schedule-mode` | `linear` | RF time schedule: `linear`, or `sway` (Sway Sampling). |
 | `sway_coeff` | `--sway-coeff` | `-1.0` | Sway Sampling coefficient; negative values spend more steps near the noise end. |
 | `truncation_factor` | `--truncation-factor` | `None` | Multiply the initial noise by this factor. `None` leaves it unscaled. |
@@ -511,6 +515,9 @@ changes.
 | Option | Default | Description |
 | --- | --- | --- |
 | `--checkpoint` | `Aratako/Irodori-TTS-v5-Small` | Checkpoint the page starts with: a local path or a Hugging Face repository id. |
+| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Initial codec repository or local weights file. |
+| `--model-precision` | `fp32` | Initial model precision. Same options as `model_precision` above. |
+| `--codec-precision` | `fp16` for optimized CUDA model modes, otherwise `fp32` | Same options as `codec_precision` above. CUDA Graph replay starts enabled if either component uses an optimized CUDA mode. |
 | `--output-dir` | `gradio_outputs` | Directory the generated WAV files are saved to. |
 | `--server-name` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to accept connections from other machines. |
 | `--server-port` | `7860` | Port. |

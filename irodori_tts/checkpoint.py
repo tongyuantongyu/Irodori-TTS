@@ -260,11 +260,13 @@ def load_checkpoint(path: str | Path) -> LoadedCheckpoint:
     return load_training_checkpoint(path)
 
 
-def build_model(checkpoint: LoadedCheckpoint) -> TextToLatentRFDiT:
+def build_model(
+    checkpoint: LoadedCheckpoint, *, model_type: type[TextToLatentRFDiT] = TextToLatentRFDiT
+) -> TextToLatentRFDiT:
     """Construct the model of a checkpoint on the CPU with the stored tensors as its weights
     (their dtype is kept). The text backbone is built from the stored config alone, since
     the checkpoint holds its weights."""
-    model = TextToLatentRFDiT(
+    model = model_type(
         read_v5_model_config(checkpoint.model_config),
         pretrained_backbone_config=checkpoint.text_encoder_config,
         load_pretrained_backbone_weights=False,

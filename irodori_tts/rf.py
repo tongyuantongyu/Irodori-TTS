@@ -216,9 +216,10 @@ class _CapturedVelocity(NamedTuple):
     output: torch.Tensor
 
 
-def _cuda_graph_evaluator(evaluate, device):
+def _cuda_graph_evaluator(evaluate, device, *, stream=None, pool=None):
     """One graph per CFG branch, local to this sampling call and its condition/KV tensors."""
-    stream = torch.cuda.Stream(device=device)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
     warmed = set()
     captures = {}
 
@@ -238,7 +239,7 @@ def _cuda_graph_evaluator(evaluate, device):
             static_x, static_tau = x.clone(), tau.clone()
             with torch.cuda.device(device):
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
+                with torch.cuda.graph(graph, stream=stream, pool=pool):
                     output = evaluate(name, static_x, static_tau, mask)
             # Keep even the mask alive: alternating tag guidance can pass an indexed copy.
             captured = captures[name] = _CapturedVelocity(graph, static_x, static_tau, mask, output)

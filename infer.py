@@ -14,6 +14,7 @@ import math
 from dataclasses import MISSING, fields
 from pathlib import Path
 
+from irodori_tts.devices import CODEC_PRECISIONS, MODEL_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -110,8 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         runtime,
         "model_precision",
-        choices=["fp32", "bf16"],
-        help="Model precision for weights/compute.",
+        choices=MODEL_PRECISIONS,
+        help="Model precision for weights/compute. Optimized modes require an exported model.",
     )
     _add_flag(
         runtime,
@@ -132,8 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         runtime,
         "codec_precision",
-        choices=["fp32", "bf16"],
-        help="Codec precision for weights/compute.",
+        choices=CODEC_PRECISIONS,
+        help="Codec precision for weights/compute. Optimized modes require an exported codec.",
+    )
+    _add_flag(
+        runtime,
+        "decoder_fp32_accum",
+        help="Use FP32 accumulation in sensitive optimized decoder kernels.",
     )
     _add_flag(
         runtime,

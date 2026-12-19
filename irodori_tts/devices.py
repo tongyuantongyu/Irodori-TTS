@@ -8,6 +8,16 @@ import time
 
 import torch
 
+OPT_PRECISIONS = ("fp16",)
+MODEL_PRECISIONS = CODEC_PRECISIONS = ("fp32", "bf16", *OPT_PRECISIONS)
+
+
+def _optimized_modes(device: torch.device) -> tuple[str, ...]:
+    if device.type != "cuda" or not torch.version.cuda:
+        return ()
+    major, _ = torch.cuda.get_device_capability(device)
+    return ("fp16",) if major >= 8 else ()
+
 
 def _is_mps_available() -> bool:
     backends = getattr(torch, "backends", None)
@@ -74,20 +84,25 @@ def list_available_runtime_precisions(device: str | torch.device) -> list[str]:
     """Precision names usable on ``device``."""
     resolved = resolve_runtime_device(device)
     if resolved.type in ("cuda", "xpu"):
-        return ["fp32", "bf16"]
+        return ["fp32", "bf16", *_optimized_modes(resolved)]
     return ["fp32"]
 
 
 def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtype:
-    """The floating-point dtype of a precision name (``fp32`` or ``bf16``) on ``device``."""
+    """Activation dtype outside quantized projections."""
     mode = str(precision).strip().lower()
+    if mode in OPT_PRECISIONS:
+        if mode not in _optimized_modes(device):
+            required = "SM80 or newer"
+            raise ValueError(f"{mode} requires an NVIDIA CUDA device with {required}")
+        return torch.float16
     if mode == "fp32":
         return torch.float32
     if mode == "bf16":
         if device.type not in ("cuda", "xpu"):
             raise ValueError("precision='bf16' currently requires CUDA or XPU device.")
         return torch.bfloat16
-    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, bf16.")
+    raise ValueError(f"Unsupported precision={precision!r}.")
 
 
 def move_module(

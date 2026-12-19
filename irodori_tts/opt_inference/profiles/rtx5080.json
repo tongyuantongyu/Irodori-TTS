@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "device": {"name":"GeForce RTX 5080","sm":[12,0],"multiprocessors":84},
+  "rules": {
+    "duration_readout": [
+      {"when": {"rows": [1024,null]}, "use": 2},
+      {"when": {}, "use": 1}
+    ],
+    "duration_modulation": [
+      {"when": {"n": 9216}, "use": 1}
+    ],
+    "fp16": [
+      {"when": {}, "use": "blas"}
+    ],
+    "swiglu": [
+      {"when": {"rows": [375,null]}, "use": 64},
+      {"when": {}, "use": 0}
+    ],
+    "qk": [
+      {"when": {"rows": [375,null]}, "use": 128},
+      {"when": {}, "use": 0}
+    ],
+    "mod_norm": [
+      {"when": {"rows": [375,512]}, "use": 8},
+      {"when": {"rows": [1024,1200]}, "use": 320},
+      {"when": {"rows": [1201,1600]}, "use": 8},
+      {"when": {"rows": [1601,null]}, "use": 128},
+      {"when": {"rows": [1024,null]}, "use": 8},
+      {"when": {}, "use": 0}
+    ],
+    "attention": [
+      {"when": {"encoder": false, "packed": false, "heads": 20, "time": [375,768]}, "use": "cute"},
+      {"when": {"encoder": true}, "use": [32,2,2]},
+      {"when": {}, "use": [64,4,3]}
+    ],
+    "upsample": [
+      {"when": {"c": 192, "wide": false}, "use": [256,64]},
+      {"when": {"c": [384,null], "wide": false}, "use": [128,128]},
+      {"when": {}, "use": [128,64]}
+    ],
+    "conv": [
+      {"when": {"c": 96}, "use": [256,32,32]},
+      {"when": {"c": 192, "pointwise": true}, "use": [128,32,64]},
+      {"when": {}, "use": [128,64,32]}
+    ],
+    "cublaslt": [
+      {"when": {"m": [362,384], "n": 7360, "k": 1280, "version": 130800}, "use": [67,202,128,35]},
+      {"when": {"m": [723,768], "n": 7360, "k": 1280, "version": 130800}, "use": [67,202,128,35]},
+      {"when": {"m": [1085,1152], "n": 7360, "k": 1280, "version": 130800}, "use": [67,202,128,35]},
+      {"when": {"m": [1446,1536], "n": 7360, "k": 1280, "version": 130800}, "use": [67,202,128,35]},
+      {"when": {"m": [1808,1920], "n": 7360, "k": 1280, "version": 130800}, "use": [67,202,128,35]},
+      {"when": {"m": [2169,2304], "n": 7360, "k": 1280, "version": 130800}, "use": [67,202,128,35]},
+      {"when": {"m": 2250, "n": 1280, "k": 3680, "version": 130800}, "use": [67,209,30,35]},
+      {"when": {"m": 2250, "n": 1280, "k": 1280, "version": 130800}, "use": [67,209,137,35]},
+      {"when": {"m": 2304, "n": 1280, "k": 3680, "version": 130800}, "use": [67,209,30,35]},
+      {"when": {"m": 2304, "n": 1280, "k": 1280, "version": 130800}, "use": [67,209,137,35]},
+      {"when": {"m": 3000, "n": 5120, "k": 1280, "version": 130800}, "use": [67,406,145,35]}
+    ],
+    "snake": [
+      {"when": {"c": 768, "rows": [4500,9000]}, "use": 64},
+      {"when": {}, "use": 0}
+    ]
+  }
+}

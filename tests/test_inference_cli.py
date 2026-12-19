@@ -164,6 +164,13 @@ class InferCliTests(unittest.TestCase):
         self.assertIs(key.codec_deterministic_decode, False)
         self.assertEqual(key.checkpoint[-12:], ".safetensors")
 
+    def test_optimized_precisions(self):
+        key, req = self.run_cli(
+            "--model-precision", "fp16", "--codec-precision", "fp16", "--rf-cuda-graph"
+        )
+        self.assertEqual((key.model_precision, key.codec_precision), ("fp16", "fp16"))
+        self.assertTrue(req.rf_cuda_graph)
+
     def test_low_vram_is_an_opt_in_runtime_setting(self):
         default, _ = self.run_cli()
         enabled, _ = self.run_cli("--low-vram")
