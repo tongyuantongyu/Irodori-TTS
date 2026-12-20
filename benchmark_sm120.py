@@ -22,18 +22,18 @@ def main():
     parser.add_argument(
         "--compare-precisions",
         action="store_true",
-        help="Run all four model/codec pairs with CUDA Graph replay.",
+        help="Run all six model/codec pairs with CUDA Graph replay.",
     )
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     print(torch.cuda.get_device_name(), torch.__version__)
     print("model codec graph first_ms median_ms sample_ms decode_ms peak_alloc_MiB")
-    modes = ("fp32", "fp16")
+    modes = ("fp32", "fp16", "mxfp8")
     pairs = (
         product(modes, ("fp32", "fp16"))
         if args.compare_precisions
-        else (("fp32", "fp32"), ("fp16", "fp16"))
+        else (("fp32", "fp32"), ("fp16", "fp16"), ("mxfp8", "fp16"))
     )
     for precision, codec_precision in pairs:
         key = RuntimeKey(

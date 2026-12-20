@@ -120,15 +120,19 @@ class OptimizedModel(TextToLatentRFDiT):
 
     sample_rf = staticmethod(sample_euler_rf_cfg)
 
-    def prepare(self, weights):
+    def prepare(self, precision, weights, *, attention_precision="int8"):
         # Install inference modules after moving the checkpoint to its final GPU.
         for parent in list(self.modules()):
             for name, child in parent.named_children():
                 if isinstance(child, RMSNorm):
                     setattr(parent, name, InferenceRMSNorm(child))
+        if hasattr(self, "context_kv"):
+            self.context_norm = torch.stack([b.attention.k_norm.weight for b in self.blocks])
         if self.duration_predictor is not None:
             self.duration_predictor = InferenceDurationPredictor(self.duration_predictor)
-        self.inference_plan = Plan(self, weights)
+        self.inference_plan = Plan(
+            self, precision, weights, attention_precision=attention_precision
+        )
         stream = self.inference_plan.capture_stream
         pool = self.inference_plan.graph_pool
         self.pretrained_text_backbone = InferenceTextBackbone(
@@ -154,7 +158,26 @@ class OptimizedModel(TextToLatentRFDiT):
             )
         return super()._encode_tokens(projector, backbone, ids, mask)
 
+    def _packed_context(self, conditions):
+        # Each GEMM produces all layers' keys followed by all layers' values.
+        attn = self.blocks[0].attention
+        shape = (2, len(self.blocks), attn.heads, attn.head_dim)
+        factors = phase(conditions.prefix_positions)
+        projections = []
+        for name in (*CONDITION_NAMES, "latent"):
+            x = conditions.prefix if name == "latent" else getattr(conditions, name)
+            k, v = self.context_kv[name](x).unflatten(-1, shape).unbind(2)
+            k = norm(k, self.context_norm, attn.k_norm.eps)
+            if name == "latent":
+                a, b = k.chunk(2, -2)
+                c, s = factors
+                k = torch.cat((rotate(a, (c.unsqueeze(-3), s.unsqueeze(-3))), b), -2)
+            projections.extend((k.unbind(2), v.unbind(2)))
+        return list(zip(*projections, strict=True))
+
     def project_context(self, conditions: Conditions):
+        if hasattr(self, "context_kv"):
+            return self._packed_context(conditions)
         factors = phase(conditions.prefix_positions)
         cache = []
         for block in self.blocks:

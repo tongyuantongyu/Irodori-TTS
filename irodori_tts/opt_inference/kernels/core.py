@@ -293,7 +293,7 @@ def _latent_qk(X, Q, K, WQ, WK, Cos, Sin, T, HEADS: tl.constexpr, EPS: tl.conste
         tl.store(dst + row * HEADS * 64 + col, tl.reshape(y, (64,)))
 
 
-def latent_attention(combined, attn, factors, mask):
+def latent_attention(combined, attn, factors, mask, *, mx_weight=None):
     b, t, width = combined.shape
     d = width // 4
     assert d == attn.heads * 64 and combined.is_contiguous()
@@ -313,6 +313,12 @@ def latent_attention(combined, attn, factors, mask):
         enable_fp_fusion=False,
     )
     v = combined.view(b, t, 4, attn.heads, 64)[:, :, 2]
+    if mx_weight is not None:
+        from .sm12x.fused import gated_attention as packed_attention
+
+        return packed_attention(
+            q, k, v, mask, combined[..., 3 * d :], mx_weight=mx_weight, encoder=True
+        )
     return gated_attention(q, k, v, mask, combined[..., 3 * d :], encoder=True)
 
 

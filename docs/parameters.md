@@ -380,12 +380,20 @@ reports that in the result's `messages`.
 | `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder` has the same encoder with a smaller decoder that writes 24 kHz audio; see [Fast decoder](inference.md#fast-decoder). |
-| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA or XPU), or [optimized CUDA inference](inference.md#optimized-cuda-inference) with `fp16` (SM80+) for v5 Small RF. Match the precision of an exported file. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA or XPU), or [optimized CUDA inference](inference.md#optimized-cuda-inference) with `fp16` (SM80+), `mxfp8` or `w4a8` (SM12x) for v5 Small RF. Optimized modes require a matching exported model. |
+| `attention_precision` | `--attention-precision` | `int8` | For MXFP8 and W4A8 models, choose `int8` or `mxfp8` queries and keys with MXFP8 probabilities and values in the first ten blocks, or `fp16` attention throughout. The same model export supports all three. |
 | `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `pin_memory` | `--pin-memory` / `--no-pin-memory` | `True` | Use page-locked system RAM for faster CUDA transfers of ordinary (non-quantized) weights in low-VRAM mode. Disable to reduce host memory use. Has no effect without `--low-vram`. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
-| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16`, or [optimized CUDA inference](inference.md#optimized-cuda-inference) with `fp16` for full DACVAE. The fast decoder requires `fp32` or `bf16` and runs its decoder in `fp32`. |
-| `decoder_fp32_accum` | `--[no-]decoder-fp32-accum` | `True` | Use FP32 accumulation in sensitive optimized decoder convolutions. |
+| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16`, or [optimized CUDA inference](inference.md#optimized-cuda-inference) with `fp16`, `mxfp8` or `w4a8` for full DACVAE. Optimized modes require a matching exported codec. Low-bit formats quantize decoder residual convolutions and use FP16 for reference encoding. The fast decoder requires `fp32` or `bf16` and runs its decoder in `fp32`. |
+| `decoder_fp32_accum` | `--[no-]decoder-fp32-accum` | `True` | Use FP32 accumulation in sensitive optimized decoder convolutions. Quantized mean correction stays enabled either way. |
+| `text_backbone_checkpoint` | `--text-backbone-checkpoint` | `None` | Text backbone from a compatible optimized model. W4A8 models supply MXFP8 text by default. Separate exports can provide W4A8 or W4A16 text. See [text backbone reconstruction](../quantization/README.md#text-backbone-reconstruction). |
+| `caption_backbone_checkpoint` | `--caption-backbone-checkpoint` | `None` | Caption backbone from a compatible optimized model. |
+| `speaker_encoder_checkpoint` | `--speaker-encoder-checkpoint` | `None` | Speaker encoder from a compatible optimized model. |
+| `prefix_encoder_checkpoint` | `--prefix-encoder-checkpoint` | `None` | Continuation encoder from a compatible optimized model. |
+| `context_kv_checkpoint` | `--context-kv-checkpoint` | `None` | Context key and value projections across diffusion blocks. |
+| `duration_predictor_checkpoint` | `--duration-predictor-checkpoint` | `None` | Duration predictor from a compatible optimized model. |
+| `codec_encoder_checkpoint` | `--codec-encoder-checkpoint` | `None` | Reference encoder and input projection from a compatible optimized codec. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
 | `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
@@ -514,10 +522,13 @@ changes.
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `--model-sources` | `model_sources.json` if present in the working directory | [Named local model and codec files](inference.md#local-weight-sources-in-gradio). Each selector starts with its first compatible source and changes independently. |
 | `--checkpoint` | `Aratako/Irodori-TTS-v5-Small` | Checkpoint the page starts with: a local path or a Hugging Face repository id. |
 | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Initial codec repository or local weights file. |
 | `--model-precision` | `fp32` | Initial model precision. Same options as `model_precision` above. |
-| `--codec-precision` | `fp16` for optimized CUDA model modes, otherwise `fp32` | Same options as `codec_precision` above. CUDA Graph replay starts enabled if either component uses an optimized CUDA mode. |
+| `--attention-precision` | `int8` | Initial attention precision for MXFP8 and W4A8 models. |
+| `--[no-]decoder-fp32-accum` | `True` | Initial FP32 accumulation setting for optimized codecs. |
+| `--codec-precision` | Detected export precision or `fp32` | Same options as `codec_precision` above. CUDA Graph replay starts enabled if either component uses an optimized CUDA mode. |
 | `--output-dir` | `gradio_outputs` | Directory the generated WAV files are saved to. |
 | `--server-name` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to accept connections from other machines. |
 | `--server-port` | `7860` | Port. |

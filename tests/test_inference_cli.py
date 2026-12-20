@@ -165,11 +165,33 @@ class InferCliTests(unittest.TestCase):
         self.assertEqual(key.checkpoint[-12:], ".safetensors")
 
     def test_optimized_precisions(self):
-        key, req = self.run_cli(
-            "--model-precision", "fp16", "--codec-precision", "fp16", "--rf-cuda-graph"
-        )
-        self.assertEqual((key.model_precision, key.codec_precision), ("fp16", "fp16"))
-        self.assertTrue(req.rf_cuda_graph)
+        for precision, codec in (
+            ("mxfp8", "fp16"),
+            ("fp16", "mxfp8"),
+            ("w4a8", "w4a8"),
+            ("w4a8", "fp16"),
+            ("mxfp8", "w4a8"),
+        ):
+            key, req = self.run_cli(
+                "--model-precision", precision, "--codec-precision", codec, "--rf-cuda-graph"
+            )
+            self.assertEqual((key.model_precision, key.codec_precision), (precision, codec))
+            self.assertTrue(req.rf_cuda_graph)
+
+    def test_attention_precision_is_independent_of_model_and_codec(self):
+        for model in ("mxfp8", "w4a8"):
+            options = ("--model-precision", model, "--codec-precision", "fp16")
+            default, _ = self.run_cli(*options)
+            mx, _ = self.run_cli(*options, "--attention-precision", "mxfp8")
+            fp, _ = self.run_cli(
+                *options, "--attention-precision", "fp16", "--no-decoder-fp32-accum"
+            )
+            self.assertTrue(default.decoder_fp32_accum)
+            self.assertFalse(fp.decoder_fp32_accum)
+            self.assertEqual(fp.attention_precision, "fp16")
+            self.assertEqual(default.attention_precision, "int8")
+            self.assertEqual(mx.attention_precision, "mxfp8")
+            self.assertEqual((mx.model_precision, mx.codec_precision), (model, "fp16"))
 
     def test_low_vram_is_an_opt_in_runtime_setting(self):
         default, _ = self.run_cli()
@@ -183,6 +205,9 @@ class InferCliTests(unittest.TestCase):
 
     def test_unknown_and_abbreviated_options_are_rejected(self):
         for options in (
+            ("--model-precision", "w4a8-center-emu"),
+            ("--model-precision", "w8a8-emu"),
+            ("--attention-precision", "fp4"),
             ("--cfg-guidance-mode", "joint"),
             ("--cfg-scale", "3"),
             ("--num-step", "4"),

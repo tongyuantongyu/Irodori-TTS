@@ -14,7 +14,7 @@ import math
 from dataclasses import MISSING, fields
 from pathlib import Path
 
-from irodori_tts.devices import CODEC_PRECISIONS, MODEL_PRECISIONS
+from irodori_tts.devices import ATTENTION_PRECISIONS, CODEC_PRECISIONS, MODEL_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -23,6 +23,7 @@ from irodori_tts.inference_runtime import (
     download_hf_checkpoint,
     save_wav,
 )
+from irodori_tts.model_sources import PARTS
 
 # Options of this script itself; they are not fields of the runtime key or the request.
 # (``--checkpoint`` is resolved to the path that becomes ``RuntimeKey.checkpoint``.)
@@ -102,6 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     runtime = parser.add_argument_group("runtime (RuntimeKey)")
+    for name, label in PARTS.items():
+        _add(
+            runtime,
+            name,
+            metavar="FILE",
+            help=f"{label} weights from another compatible optimized export.",
+        )
     _add(
         runtime,
         "model_device",
@@ -113,6 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
         "model_precision",
         choices=MODEL_PRECISIONS,
         help="Model precision for weights/compute. Optimized modes require an exported model.",
+    )
+    _add(
+        runtime,
+        "attention_precision",
+        choices=ATTENTION_PRECISIONS,
+        help="Attention for MXFP8 and W4A8 models. Choose FP16 or use INT8/MXFP8 queries and keys with MXFP8 probabilities and values.",
     )
     _add_flag(
         runtime,

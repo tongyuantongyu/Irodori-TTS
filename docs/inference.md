@@ -464,12 +464,22 @@ export and disable low-VRAM mode for the optimized model.
 | Precision | Hardware | Computation |
 | --- | --- | --- |
 | `fp16` | NVIDIA SM80 or newer | FP16 model and full codec |
+| `mxfp8` | NVIDIA SM12x | E4M3 weights and activations with E8M0 scales |
+| `w4a8` | NVIDIA SM12x | E2M1 weights and E4M3 activations with E8M0 scales |
 
-The optimized paths need CUDA PyTorch and Triton.
+The optimized paths need CUDA PyTorch and Triton. Native MXFP8 uses
+`torch.nn.functional.scaled_mm` or CuTe DSL for projections. W4A8 requires
+CUDA 13, CUTLASS DSL and TVM FFI. The tested Windows setup uses PyTorch
+2.14.1, triton-windows 3.9.0, CUTLASS DSL 4.9.0 and an RTX 5080.
+The SM12x MXFP8 products use block-scaled MMA with one scale per 32 values.
+The CuTe DSL GEMM loads scales per 32-channel block. For projections with
+channel smoothing, the tuner can also fuse SwiGLU with MXFP8 packing.
+See the [RTX 5080 comparison](../benchmarks/README.md#sm12x-scale-handling)
+for the measured effect on synthesis.
 With CUTLASS DSL and TVM FFI installed, FP16 inference can use CuTe DSL for
 buffered Q/K normalization and RoPE, SwiGLU, gated residual RMSNorm with
 modulation and the 768-channel Snake activation. SM12x adds a double-buffered
-FP16 DiT attention kernel. Triton covers
+FP16 DiT attention kernel and centered MXFP8 decoder packing. Triton covers
 the same operations when CuTe DSL is unavailable. The [GPU profile](tuning.md#rule-format)
 can pin the attention backend when comparing fixed-seed output.
 
@@ -480,17 +490,117 @@ directory per precision. Each exported component loads without its source
 checkpoint or calibration files. Match each precision flag to its file.
 
 ```powershell
-python infer.py --checkpoint ../opt_weights/fp16/model.safetensors --codec-repo ../opt_weights/fp16/codec.safetensors --model-precision fp16 --codec-precision fp16 --rf-cuda-graph --text "明日の会議は、十時からに変更になりました。" --output-wav outputs/example.wav
+python infer.py --checkpoint ../opt_weights/mxfp8/model.safetensors --codec-repo ../opt_weights/fp16/codec.safetensors --model-precision mxfp8 --codec-precision fp16 --rf-cuda-graph --text "明日の会議は、十時からに変更になりました。" --output-wav outputs/example.wav
 ```
 
-In Gradio use **Checkpoint** and **Codec** for the two files. To compare model
+For MXFP8 and W4A8 models, choose **Attention precision** in Gradio,
+`--attention-precision` in the CLI or `attention_precision` in `RuntimeKey`.
+The same export supports all three settings. Each setting gets its own
+runtime and CUDA graphs.
+
+| Setting | First ten diffusion blocks | Last two blocks |
+| --- | --- | --- |
+| `int8` (default) | INT8 queries and keys, MXFP8 probabilities and values | FP16 |
+| `mxfp8` | MXFP8 queries, keys, probabilities and values | FP16 |
+| `fp16` | FP16 attention | FP16 |
+
+The attention setting leaves the model's projection weights unchanged.
+FP16, BF16 and FP32 models use their own attention precision.
+
+### Local weight sources in Gradio
+
+Run `python gradio_app.py --model-sources ../model_sources.json` to load a local
+list at startup. Gradio also looks for `model_sources.json` in the working
+directory when the option is omitted. Paths inside the file are relative to
+the JSON file. Restart Gradio to pick up edits.
+
+```json
+{
+  "v5 Small optimized": {
+    "model": [
+      "opt_weights/mxfp8/model.safetensors",
+      "opt_weights/fp16/model.safetensors",
+      "opt_weights/w4a8/model.safetensors"
+    ]
+  },
+  "v5 Small original": {
+    "model": "Irodori-TTS-v5-Small/model.safetensors"
+  },
+  "DACVAE optimized · 48 kHz": {
+    "codec": [
+      "opt_weights/fp16/codec.safetensors",
+      "opt_weights/mxfp8/codec.safetensors",
+      "opt_weights/w4a8/codec.safetensors"
+    ]
+  },
+  "DACVAE original · 48 kHz": {
+    "codec": "Semantic-DACVAE-Japanese-32dim/weights.pth"
+  },
+  "DACVAE Fast Decoder · 24 kHz": {
+    "codec": "Semantic-DACVAE-Japanese-32dim-Fast-Decoder/weights.pth"
+  }
+}
+```
+
+Each name can supply a model, a codec, or both. Each field takes one path or
+a list of files. Package each optimized variant as a complete
+`model.safetensors` with its tokenizer or a complete `codec.safetensors`.
+Install only the variants you need. Gradio skips missing files with a warning.
+Give two checkpoints of the same precision different source names.
+
+**Model source** and **Codec source** are independent. Each starts with the
+first compatible entry in file order. Changing one leaves the other in place.
+Select **Manual path or Hugging Face** in either menu to enter a file path or
+repository ID for that component.
+
+Gradio reads the safetensors headers without loading the weights onto the GPU.
+The two precision menus list the installed choices supported by each device.
+Gradio preserves a valid selection
+and otherwise chooses the first compatible file in list order. A single
+precision is locked. If there is no compatible precision, change the device
+or source. Original model and codec files support FP32 and, where available,
+BF16. TorchAO checkpoints use BF16 activations.
+
+To try the fast decoder with any model above, choose **DACVAE Fast Decoder ·
+24 kHz** as the codec. Its file includes the 48 kHz reference encoder and a
+24 kHz LFM decoder. The codec precision controls the encoder. The LFM decoder
+always runs in FP32.
+
+For optimized exports, open **Override model components** or **Override codec
+components** to pick another file for an individual component. **Inherit**
+uses the selected model or codec.
+The main model provides the diffusion projections and tokenizer. You can
+replace the text backbone, caption backbone, speaker encoder, continuation
+encoder, context K/V projections and duration predictor individually. The
+codec reference encoder override includes its input projection. The output
+projection and decoder stay with the selected codec.
+
+The text and caption backbones follow the selected source precision independently
+of the diffusion model. For example, set both backbone overrides to FP16 to
+isolate how the quantized diffusion model sounds. The CLI equivalents are
+`--text-backbone-checkpoint` and `--caption-backbone-checkpoint`. Quantized
+backbones and packed conditioning projections require SM12x. The speaker,
+continuation and context K/V overrides also support mixing dense and packed
+exports. The duration predictor and codec reference encoder use FP16.
+Each component loads in its source format. Model and backbone configurations
+or codec construction options must match. Use exports with matching tokenizer and latent
+semantics. The loader cannot infer those semantics from tensor shapes.
+
+**Load model** applies the choices. **Generate** loads them automatically if
+needed. Changing a component changes the runtime cache key. The model status
+shows the resolved files and active overrides.
+
+### Direct weight selection
+
+For manual paths in Gradio use **Checkpoint** and **Codec** for the two files. To compare model
 precisions, keep the codec path, codec precision, seed, prompt, reference,
 duration, sampling options and graph setting fixed. To isolate the decoder,
 keep the model fixed and omit reference and continuation audio or supply the
 same precomputed latents.
 
-FP16 requires the exported model and codec files. Select FP32 or BF16 for
-the original checkpoints.
+Each FP16, MXFP8 or W4A8 component requires a matching exported
+`.safetensors` file. For a standard FP32 or BF16 component, supply its original
+checkpoint. You can mix an exported model with an original codec or vice versa.
 The fast LFM decoder uses the standard FP32 or BF16 codec setting.
 
 ### Autotuning
@@ -509,15 +619,18 @@ to repeat the search. Multiple processes can share the database. Entries
 include GPU identity, platform, Torch, CUDA, Triton, CUTLASS DSL versions,
 kernel revision, operation, dimensions and candidates.
 
+Use `IRODORI_TUNING_DIR` to supply local GPU profiles.
 See [adding a GPU profile](tuning.md) to export and test measurements.
 
 ### Execution and precision controls
 
 The runtime selects [`OptimizedModel`](../irodori_tts/opt_inference/model.py)
-and its [sampler](../irodori_tts/opt_inference/rf.py) for the FP16 CUDA mode.
-The standard model remains independent of the optimized kernels. Token
-encoding and the speaker and continuation encoders use FP16. Reference WAV
-latents are cached across compatible requests.
+and its [sampler](../irodori_tts/opt_inference/rf.py) for the three CUDA modes.
+The standard model remains independent of the optimized kernels.
+[Optimized MXFP8 and W4A8 exports](../quantization/README.md#compact-conditioning-and-decoder-exports)
+use MXFP8 for context K/V and pack the projections in all
+continuation blocks and the last five speaker blocks. Reference WAV latents are
+cached across compatible requests.
 
 With automatic duration, the optimized sampler reuses the text, speaker and
 caption states from length prediction within the same request. For a continuation
@@ -525,7 +638,7 @@ with an earlier transcript, the predictor reads the new words alone and the
 sampler encodes the full transcript. Batches mixing automatic and manual
 lengths encode their conditions together for sampling.
 
-Optimized inference uses the FP16 [duration predictor](../irodori_tts/opt_inference/duration.py).
+All three optimized modes use the FP16 [duration predictor](../irodori_tts/opt_inference/duration.py).
 It fuses tag processing, conditioning projections, normalization and frame
 summation for v5 Small inputs up to 1024 tokens. Other shapes use the eager
 predictor. The fixed reduction order can change the rounded length by a frame
@@ -544,7 +657,8 @@ and velocity network. The sampler keeps up to 16 velocity graphs and evicts
 the least recently used first. With cached context and no speaker K/V scaling,
 it rounds target frames and context positions up independently to multiples
 of 32. For example, outputs from 353 through 384 frames can reuse a graph
-when the other settings match. The sampler discards
+when the other settings match. Attention places the context immediately
+after the real target to preserve MXFP8 scale groups. The sampler discards
 padding before the Euler update. Noise generation and waveform decoding use
 the requested length.
 
@@ -561,13 +675,33 @@ A new bucket needs a capture on first use. Reusing a bucket can add some
 work for padded rows. The decoder can still compile kernels for a new
 length even when sampling reuses a graph.
 
+The optimized model uses fused attention and projections. Both ModernBERT
+backbones use packed token tables and block-scaled attention and MLP projections
+in the low-bit exports. The default MXFP8 and W4A8 models share a
+[JSUT-fitted MXFP8 text backbone](../quantization/README.md#text-backbone-reconstruction).
+W4A8 also uses MXFP8 for the caption MLP output projections. The caption token
+table and remaining caption projections use MXFP4 weights. The attention precision selector applies to the diffusion blocks only.
+MXFP8 selects
+between scaled cuBLASLt and available CuTe DSL kernels through the tuner.
+W4A8 uses the CuTe DSL mixed-precision kernel. INT8 queries and keys use
+a symmetric scale per token and head. Quantized attention uses a fixed 2⁻⁸
+probability scale.
+
 The decoder fuses dilated convolutions with Snake and pointwise projections
 with residual additions. **Decoder FP32 accumulation** is enabled by default
 (`decoder_fp32_accum=True`). It reduces rounding noise around 12 kHz in the
 first three upsampling stages and the 96-channel FP16 residual stage while
 keeping activation buffers in FP16. Use `--no-decoder-fp32-accum` to disable
 these extra FP32 accumulators. The final 96-channel upsampling stage always
-accumulates in FP32.
+accumulates in FP32. The setting leaves quantized mean correction enabled.
+
+Both low-bit decoders quantize deviations from short temporal means in 24
+residual convolutions. FP16 projections restore the means. W4A8 preserves two
+and four mean phases at 24 and 48 kHz respectively. MXFP8 and W4A8 codecs pack the
+input convolution and first two upsamplers. The 10× upsampler uses MXFP8 in
+both formats. Each packed filter restores the projection of its calibrated
+channel means while combining taps. The final two upsamplers, waveform
+output and codec reference encoder remain in FP16.
 
 ### RTX 5080 inference timings
 
@@ -582,6 +716,10 @@ and excluding model loading and file I/O. Each column has its own median.
 | Original FP32 | 1074.91 | 89.29 | 1165.05 | 1827.55 | 163.89 | 1992.38 |
 | Original BF16 | 556.15 | 45.86 | 602.95 | 790.79 | 92.78 | 885.11 |
 | Fast FP16 | 105.80 | 19.08 | 126.08 | 211.03 | 38.59 | 251.45 |
+| MXFP8, INT8 Q/K | 77.96 | 17.20 | 96.33 | 138.46 | 33.34 | 173.27 |
+| MXFP8, MXFP8 Q/K | 77.21 | 17.30 | 95.84 | 136.81 | 33.65 | 172.03 |
+| W4A8, INT8 Q/K | 77.73 | 18.31 | 97.86 | 136.37 | 35.07 | 172.85 |
+| W4A8, MXFP8 Q/K | 76.89 | 18.32 | 96.51 | 136.30 | 35.13 | 172.91 |
 
 `profile_sm120.py` uses a fixed Japanese prompt per length, a style caption,
 seed 42, no reference audio and no tail trimming. Each process warmed each
@@ -589,42 +727,30 @@ shape three times before 15 timed calls for the original models and seven for
 the optimized models. CUDA Graphs were enabled throughout.
 The original runs used the package from commit `883a3ae`, which captures
 velocity graphs per request. Optimized CUDA inference reuses graphs across matching requests.
-The optimized timings were collected using the original checkpoints, with weight packing completed before measurement.
+The optimized rows used `--no-decoder-fp32-accum`. Both Q/K variants
+load the same exported weights for each model precision.
+Add `--attention-precision mxfp8` to measure MXFP8 Q/K on the low-bit models.
 
 To measure repeated synthesis with the exported weights, run the following
 from the repository root in PowerShell.
 
 ```powershell
 $env:OMP_NUM_THREADS = "3"
-foreach ($mode in "fp16") {
-    python profile_sm120.py --packed-dir ../opt_weights --runs 7 --model-precision $mode --codec-precision $mode
+foreach ($mode in "fp16", "mxfp8", "w4a8") {
+    python profile_sm120.py --packed-dir ../opt_weights --no-decoder-fp32-accum --runs 7 --model-precision $mode --codec-precision $mode
 }
 ```
 
-For the original baselines, run the same driver against the archived Python
-package. The `runtime` line should point into the ZIP file, show the requested
-dtype twice and report `optimized False`.
-
-```powershell
-$env:OMP_NUM_THREADS = "3"
-$archive = Join-Path $env:TEMP "irodori-883a3ae.zip"
-git archive --format=zip --output=$archive 883a3ae irodori_tts
-$previousPath = $env:PYTHONPATH
-try {
-    $env:PYTHONPATH = $archive
-    foreach ($mode in "fp32", "bf16") {
-        python -P profile_sm120.py --runs 15 --model-precision $mode --codec-precision $mode
-    }
-} finally {
-    $env:PYTHONPATH = $previousPath
-}
-```
+To measure the current standard implementations, run the same command with
+`fp32` or `bf16` for both precision flags. The script selects the original
+checkpoint separately for each standard component.
 
 ### Profiling
 
 Run `python profile_sm120.py --runs 11` from the repository root to time
-the 15- and 30-second examples. Add `--packed-dir ../opt_weights` for direct
-loading. The script warms
+the 15- and 30-second examples. Optimized components load from
+`../opt_weights` by default. Use `--packed-dir` to change the export root.
+The script warms
 each shape three times and reports median latency through CPU waveform delivery.
 For a single warmed request under Nsight Systems, select one length and enable
 CUDA graph node tracing. For example, with `nsys` and the environment on PATH, run

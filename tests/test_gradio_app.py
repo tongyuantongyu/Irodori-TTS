@@ -1,5 +1,6 @@
 """The Gradio page turns its control values into the runtime key and the sampling request."""
 
+import asyncio
 import contextlib
 import io
 import json
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import gradio as gr
 import torch
+from gradio.state_holder import SessionState
 
 import gradio_app
 from gradio_app import (
@@ -109,22 +111,200 @@ class GradioAppTests(unittest.TestCase):
         with patch.object(
             gradio_app,
             "list_available_runtime_precisions",
-            return_value=["fp32", "bf16", "fp16"],
+            return_value=[
+                "fp32",
+                "bf16",
+                "fp16",
+                "mxfp8",
+                "w4a8",
+            ],
         ):
-            for model, codec in (("fp16", "fp32"), ("fp32", "fp16")):
+            for source, precision in (("owner/raw", "fp32"), ("codec.safetensors", "fp16")):
+                _, controls = gradio_app.build_ui(model_precision="w4a8", codec_repo=source)
+                self.assertEqual(controls["codec_precision"].value, precision)
+            for model, codec in (
+                ("mxfp8", "fp32"),
+                ("mxfp8", "mxfp8"),
+                ("w4a8", "w4a8"),
+                ("w4a8", "fp16"),
+                ("mxfp8", "w4a8"),
+                ("fp32", "fp16"),
+            ):
                 with self.subTest(model=model, codec=codec):
                     opts = gradio_app.build_parser().parse_args(
                         ["--model-precision", model, "--codec-precision", codec]
                     )
                     _, controls = gradio_app.build_ui(
-                        model_precision=opts.model_precision, codec_precision=opts.codec_precision
+                        checkpoint="model.safetensors",
+                        codec_repo="codec.safetensors",
+                        model_precision=opts.model_precision,
+                        codec_precision=opts.codec_precision,
                     )
                     key = build_runtime_key(
                         {name: c.value for name, c in controls.items()},
                         checkpoint_path="model.safetensors",
                     )
                     self.assertEqual((key.model_precision, key.codec_precision), (model, codec))
+                    qk = controls["attention_precision"]
+                    self.assertEqual(key.attention_precision, "int8")
+                    self.assertEqual(qk.visible, model in ("mxfp8", "w4a8"))
+                    self.assertEqual(set(dict(qk.choices)), {"fp16", "int8", "mxfp8"})
+                    values = {name: c.value for name, c in controls.items()}
+                    self.assertTrue(key.decoder_fp32_accum)
+                    self.assertEqual(
+                        controls["decoder_fp32_accum"].visible, codec in ("fp16", "mxfp8", "w4a8")
+                    )
+                    values["decoder_fp32_accum"] = False
+                    values["attention_precision"] = "mxfp8"
+                    other = build_runtime_key(values, checkpoint_path=key.checkpoint)
+                    self.assertNotEqual(key, other)
+                    self.assertEqual(other.attention_precision, "mxfp8")
+                    self.assertFalse(other.decoder_fp32_accum)
+                    codec_choices = dict(controls["codec_precision"].choices)
+                    self.assertEqual(set(codec_choices), {"fp32", "bf16", "fp16", "mxfp8", "w4a8"})
+                    self.assertIn("mxfp8", codec_choices)
                     self.assertTrue(controls["rf_cuda_graph"].value)
+
+    def test_source_dropdown_resolves_load_and_generate(self):
+        from safetensors.torch import save_file
+
+        from irodori_tts.opt_inference.weights import FORMAT
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for component, mode in (
+                ("model", "w4a8"),
+                ("model", "fp16"),
+                ("codec", "fp16"),
+                ("codec", "mxfp8"),
+            ):
+                save_file(
+                    {"x": torch.ones(1)},
+                    root / f"{component}_{mode}.safetensors",
+                    metadata={"irodori_format": FORMAT, "component": component, "precision": mode},
+                )
+            config = root / "sources.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "Optimized": {
+                            "model": ["model_w4a8.safetensors", "model_fp16.safetensors"],
+                            "codec": "codec_fp16.safetensors",
+                        },
+                        "Other codec": {"codec": "codec_mxfp8.safetensors"},
+                        "Standard": {"model": "original.pt", "codec": "weights.pth"},
+                    }
+                )
+            )
+            (root / "original.pt").touch()
+            (root / "weights.pth").touch()
+
+            def supported(d):
+                return ["fp32", "bf16", "fp16", "mxfp8", "w4a8"] if d == "cuda" else ["fp32"]
+
+            with (
+                patch.object(gradio_app, "list_available_runtime_precisions", supported),
+                patch.object(gradio_app, "default_runtime_device", return_value="cuda"),
+                patch.object(
+                    gradio_app, "list_available_runtime_devices", return_value=["cuda", "cpu"]
+                ),
+            ):
+                args = gradio_app.build_parser().parse_args(["--model-sources", str(config)])
+                demo, c = gradio_app.build_ui(model_sources=args.model_sources, output_dir=root)
+                self.assertIsInstance(c["model_source"], gr.Dropdown)
+                self.assertEqual(
+                    list(dict(c["model_source"].choices))[:2], ["Optimized", "Standard"]
+                )
+                self.assertEqual(c["model_precision"].value, "w4a8")
+                self.assertEqual(c["codec_precision"].value, "fp16")
+                self.assertFalse(c["codec_precision"].interactive)
+                self.assertFalse(c["checkpoint_source"].visible)
+                callbacks = {fn.fn.__name__: fn.fn for fn in demo.fns.values() if fn.fn}
+                self.assertEqual(c["codec_source"].value, "Optimized")
+                self.assertTrue(c["codec_source"].visible)
+                self.assertIn("Other codec", dict(c["codec_source"].choices))
+                self.assertNotIn("Other codec", dict(c["model_source"].choices))
+                refresh = {
+                    fn.inputs[0]: fn
+                    for fn in demo.fns.values()
+                    if fn.fn and fn.fn.__name__ == "refresh"
+                }
+                state = SessionState(demo)
+
+                async def switch(role, source, mode, device="cuda", path=""):
+                    fn = refresh[c[role + "_source"]]
+                    result = await demo.process_api(fn, [source, device, mode, path], state=state)
+                    update, manual, extra, overrides = result["data"]
+                    precision = state[c[role + "_precision"]._id]
+                    self.assertEqual(precision.preprocess(update["value"]), update["value"])
+                    self.assertEqual(manual["visible"], source == gradio_app.MANUAL)
+                    return update, extra["visible"], overrides["visible"]
+
+                async def exercise_switches():
+                    model, attention, parts = await switch("model", "Standard", "w4a8")
+                    self.assertEqual(model["value"], "fp32")
+                    self.assertFalse(attention or parts)
+                    # A second event can arrive with the browser's pre-switch precision.
+                    model, _, _ = await switch("model", "Standard", "w4a8", "cpu")
+                    self.assertEqual(model["value"], "fp32")
+                    self.assertFalse(model["interactive"])
+                    model, attention, parts = await switch("model", "Optimized", "fp32")
+                    self.assertEqual(model["value"], "w4a8")
+                    self.assertTrue(attention and parts)
+                    codec, accum, parts = await switch("codec", "Standard", "fp16")
+                    self.assertEqual(codec["value"], "fp32")
+                    self.assertFalse(accum or parts)
+                    self.assertEqual(state[c["model_precision"]._id].preprocess("w4a8"), "w4a8")
+                    model, attention, parts = await switch("model", "Optimized", "fp16")
+                    self.assertEqual(model["value"], "fp16")
+                    self.assertTrue(parts and not attention)
+                    model, _, _ = await switch("model", "Optimized", "fp16", "cpu")
+                    self.assertIsNone(model["value"])
+                    self.assertFalse(model["interactive"])
+                    for role, expected in (("model", "w4a8"), ("codec", "mxfp8")):
+                        manual_path = c["codec_repo" if role == "codec" else "checkpoint_source"]
+                        update, _, _ = await switch(
+                            role, gradio_app.MANUAL, expected, path=manual_path.value
+                        )
+                        self.assertEqual(update["value"], "fp32")
+                        update, _, _ = await switch(
+                            role,
+                            gradio_app.MANUAL,
+                            "fp32",
+                            path=str(root / f"{role}_{expected}.safetensors"),
+                        )
+                        self.assertEqual(update["value"], expected)
+                        self.assertFalse(update["interactive"])
+                    codec, accum, parts = await switch("codec", "Other codec", "fp16")
+                    self.assertEqual(codec["value"], "mxfp8")
+                    self.assertTrue(accum and parts)
+
+                asyncio.run(exercise_switches())
+                data = {control: control.value for control in c.values()}
+                data.update(
+                    {
+                        c["text"]: "Hello",
+                        c["codec_source"]: "Other codec",
+                        c["codec_precision"]: "mxfp8",
+                        c["speaker_encoder_checkpoint"]: str(root / "model_fp16.safetensors"),
+                    }
+                )
+                runtime = stub_runtime()
+
+                def load(key):
+                    runtime.key = key
+                    return runtime, True
+
+                with patch.object(gradio_app, "get_cached_runtime", side_effect=load) as get:
+                    callbacks["on_load"](data)
+                    callbacks["on_generate"](data, progress=lambda *a, **kw: None)
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(get.call_args_list[0], get.call_args_list[1])
+                self.assertEqual(runtime.key.checkpoint, str(root / "model_w4a8.safetensors"))
+                self.assertEqual(runtime.key.codec_repo, str(root / "codec_mxfp8.safetensors"))
+                self.assertEqual(
+                    runtime.key.speaker_encoder_checkpoint, str(root / "model_fp16.safetensors")
+                )
 
     def test_parser_defaults_and_no_abbreviations(self):
         args = gradio_app.build_parser().parse_args([])

@@ -7,8 +7,11 @@ idle and exercise the lengths, guidance settings and reference inputs you use.
 ```powershell
 $env:IRODORI_AUTOTUNE = "on"
 $env:IRODORI_TUNING_CACHE = "../tuning/run.sqlite3"
-foreach ($mode in "fp16") {
+foreach ($mode in "fp16", "mxfp8", "w4a8") {
     python profile_sm120.py --packed-dir ../opt_weights --runs 5 --model-precision $mode --codec-precision $mode
+}
+foreach ($mode in "mxfp8", "w4a8") {
+    python profile_sm120.py --packed-dir ../opt_weights --runs 5 --model-precision $mode --codec-precision $mode --attention-precision mxfp8
 }
 python -m irodori_tts.opt_inference.tuning --export ../tuning/profiles/my-gpu.json
 ```
@@ -47,15 +50,26 @@ the boundaries. The [field table](../irodori_tts/opt_inference/profile.py)
 defines the shape for each operation. Kernels enumerate legal candidates and
 provide a safe first choice for uncovered shapes when timing is disabled.
 
+The `int8_attention` and `mx_attention` profiles tune the two Q/K formats
+independently. Both use MXFP8 for the probability/value product.
 The FP16 `attention` choice `"cute"` uses four warps and 32 keys per tile on
 SM12x. It requires a contiguous combined projection and aligned, padded keys.
 A three-integer choice selects the Triton query tile, warps and stages. The
-encoder uses Triton. To pin the FP16 DiT
+encoder and attention with a packed output use Triton. To pin the FP16 DiT
 to Triton on RTX 5080, use a local profile with the rule
 `{"when":{"encoder":false,"packed":false},"use":[64,4,3]}` for `attention`
 and leave `IRODORI_AUTOTUNE` set to `auto` or `off`.
 
-For `qk`, `swiglu` and `mod_norm`, rows count batch times target frames.
+The FP16 duration predictor tunes `duration_modulation` by total projection
+width `n`. Choices 1, 2 and 4 give output rows per warp for a fused
+speaker, voice and style projection. Choice 0 uses three cuBLAS projections,
+which also handle batches larger than one. For `duration_readout`, `rows`
+counts batch size times text length (including any graph padding) and `d`
+is the predictor width. Choices 1, 2, 4 and 8 give warps per token.
+
+For `qk`, `swiglu`, `mx_swiglu` and `mod_norm`, rows count batch times target frames.
+`mx_swiglu` fuses channel smoothing and MXFP8 packing for 3680-wide inputs.
+Projections with calibrated rotations or permutations use a separate kernel.
 Choice `0` selects Triton and `64` or `128` selects the CuTe DSL thread count.
 For `mod_norm`, choices `2` and `8` select Triton warps, while `160` and
 `320` use five CuTe warps per row with one or two rows per block. The partial
@@ -64,7 +78,9 @@ selected launch updates the live residual.
 
 The `snake` rule counts batch times decoder samples and distinguishes inputs
 with a fused bias. Choice `0` selects Triton, and positive values select CuTe
-threads.
+threads. The `mx_center` pair specifies 32-channel groups per program and
+warps per block. Zero groups selects the CuTe warp reduction. The 384-channel
+profile switches to tiled Triton above 45000 samples or for a batch above one.
 
 The optional `cublaslt` rules select a Windows FP16 algorithm by exact
 cuBLASLt version and shape. The four values specify algorithm, tile, custom

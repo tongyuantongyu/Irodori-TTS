@@ -18,6 +18,7 @@ from huggingface_hub import hf_hub_download
 from torch.nn.utils.weight_norm import WeightNorm
 
 from .audio_io import load_audio
+from .devices import QUANTIZED_DECODERS
 
 _CODEC_DEFAULT = object()
 
@@ -137,8 +138,16 @@ class DACVAECodec:
         deterministic_encode: bool = True,
         deterministic_decode: bool = True,
         normalize_db: float | None = -16.0,
+        decoder_precision: str | None = None,
         decoder_fp32_accum: bool = True,
+        encoder_checkpoint: str | None = None,
     ) -> DACVAECodec:
+        if encoder_checkpoint and dtype != torch.half:
+            raise ValueError("A codec encoder override requires an optimized codec")
+        if decoder_precision is not None and (
+            decoder_precision not in QUANTIZED_DECODERS or dtype != torch.half
+        ):
+            raise ValueError("Quantized decoders require a supported mode and an FP16 codec")
         if dtype == torch.half and not str(repo_id).strip().endswith(".safetensors"):
             raise ValueError(
                 "Optimized codec inference requires an exported codec.safetensors file. Run python -m quantization.export first."
@@ -179,9 +188,10 @@ class DACVAECodec:
             model = load_codec(
                 DACVAE,
                 location,
-                "fp16",
+                decoder_precision or "fp16",
                 device,
                 decoder_fp32_accum=decoder_fp32_accum,
+                encoder_checkpoint=encoder_checkpoint,
             )
         elif fast_decoder is None:
             model = DACVAE.load(location)

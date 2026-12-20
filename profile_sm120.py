@@ -7,7 +7,7 @@ from statistics import median
 
 import torch
 
-from irodori_tts.devices import OPT_PRECISIONS
+from irodori_tts.devices import ATTENTION_PRECISIONS, OPT_PRECISIONS
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
 
 TEXT = (
@@ -24,8 +24,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, choices=(15, 30), nargs="+", default=[15, 30])
     parser.add_argument("--runs", type=int, default=9)
-    modes = ("fp32", "bf16", "fp16")
+    modes = ("fp32", "bf16", "fp16", "mxfp8", "w4a8")
     parser.add_argument("--model-precision", choices=modes, default="fp16")
+    parser.add_argument(
+        "--attention-precision",
+        choices=ATTENTION_PRECISIONS,
+        default="int8",
+        help="Attention precision for MXFP8 and W4A8 models.",
+    )
     parser.add_argument("--codec-precision", choices=modes, default="fp16")
     parser.add_argument(
         "--packed-dir",
@@ -53,6 +59,7 @@ def main():
         args.model_precision,
         "cuda",
         args.codec_precision,
+        attention_precision=args.attention_precision,
         decoder_fp32_accum=args.decoder_fp32_accum,
     )
     print(
@@ -60,9 +67,14 @@ def main():
         torch.__version__,
         "decoder_fp32_accum",
         args.decoder_fp32_accum,
+        "attention_precision",
+        args.attention_precision,
     )
     print("model", args.model_precision, "codec", args.codec_precision)
     rt = InferenceRuntime.from_key(key)
+    plan = getattr(rt.model, "inference_plan", None)
+    if plan and plan.mx_attention_layers:
+        print("Q/K", plan.attention_precision, "P/V mxfp8", plan.mx_attention_layers, "layers")
     print(
         "runtime",
         inspect.getfile(InferenceRuntime),

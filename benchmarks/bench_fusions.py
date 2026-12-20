@@ -10,7 +10,7 @@ from irodori_tts.opt_inference.kernels import core, cute_fusions
 from . import cute_fusions as candidates
 
 THREADS = (64, 128, 256)
-OPS = ("norm", "silu", "gate", "snake", "biased_snake", "skip")
+OPS = ("norm", "silu", "mx_silu", "gate", "snake", "biased_snake", "skip", "mx_snake")
 
 
 def replay(ops, repeats=32, rounds=13):
@@ -47,6 +47,72 @@ def replay(ops, repeats=32, rounds=13):
 
 def rand(*shape):
     return torch.randn(*shape, device="cuda", dtype=torch.half)
+
+
+def pack_trial(rows):
+    from irodori_tts.opt_inference.kernels.sm12x import cute_swiglu
+    from irodori_tts.opt_inference.kernels.sm12x.mxfp8 import pack
+
+    x = rand(rows, 7360)
+    smooth = rand(3680).abs() + 1
+    ops = {
+        "triton": lambda: pack(x, glu=True, smooth=smooth),
+        **{f"cute{n}": lambda n=n: cute_swiglu.pack(x, smooth, n) for n in THREADS},
+    }
+
+    def dequant(pair):
+        y, s = pair
+        scale = s.view(torch.uint8).view(-1, 29, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(-1, 116)
+        return (
+            y[:rows].float().view(rows, 115, 32) * (scale[:rows, :115, None].float() - 127).exp2()
+        )
+
+    ref = dequant(ops["triton"]())
+    err = max(((ref - dequant(ops[f"cute{n}"]())).norm() / ref.norm()).item() for n in THREADS)
+    print("mx_silu", rows, 3680, round(err, 7), replay(ops), flush=True)
+    assert err < 0.002
+
+
+def decoder_trial(rows, width):
+    from irodori_tts.opt_inference.kernels.sm12x import cute_decoder
+    from irodori_tts.opt_inference.kernels.sm12x.mx_decoder import WINDOW, _centered_mx
+
+    x = rand(rows, width)
+    alpha = rand(width).abs() + 0.05
+    smooth = rand(width).abs() + 1
+    block = WINDOW[width]
+    windows = (rows + block - 1) // block
+
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((width // 32, rows), dtype=torch.uint8)
+    means = x.new_empty((windows, width))
+
+    def pack(groups, warps):
+        if groups:
+            _centered_mx[(windows * (width // 32 // groups), 1)](
+                x, smooth, q, rows, width, block, scales, means, alpha, groups, num_warps=warps
+            )
+        else:
+            cute_decoder.pack(x[None], alpha, smooth, q, scales, means, warps)
+        return q, scales, means
+
+    def dequant(outputs):
+        q, scales, means = outputs
+        scale = (scales.T.float() - 127).exp2()
+        h = q.float().view(rows, -1, 32) * scale[..., None]
+        return h.view_as(x) + means.repeat_interleave(block, 0)[:rows].float()
+
+    groups, warps = {768: (4, 1), 384: (2, 1), 192: (1, 4), 96: (1, 4)}[width]
+    ops = {
+        "triton": lambda: pack(1, 8 if block == 64 else 1),
+        "tiled": lambda: pack(groups, warps),
+        **{f"cute{w}": lambda w=w: pack(0, w) for w in (1, 2, 4)},
+    }
+    ref = dequant(ops["triton"]())
+    errors = [((ref - dequant(fn())).norm() / ref.norm()).item() for fn in list(ops.values())[1:]]
+    assert all(err < 0.005 for err in errors), errors
+    del ref
+    print("mx_snake", rows, width, round(max(errors), 7), replay(ops, repeats=12), flush=True)
 
 
 def trial(op, rows, width):
@@ -114,12 +180,18 @@ def main():
     with torch.cuda.stream(torch.cuda.Stream()):
         for op in args.ops:
             for seconds in (15, 30):
-                if op in ("snake", "biased_snake", "skip"):
+                if op in ("snake", "biased_snake", "skip", "mx_snake"):
                     for width, stride in ((768, 12), (384, 120), (192, 960), (96, 1920)):
-                        trial(op, seconds * 25 * stride, width)
+                        if op == "mx_snake":
+                            decoder_trial(seconds * 25 * stride, width)
+                        else:
+                            trial(op, seconds * 25 * stride, width)
                 else:
                     for batch in (1, 2, 3):
-                        trial(op, seconds * 25 * batch, 3680 if op == "silu" else 1280)
+                        if op == "mx_silu":
+                            pack_trial(seconds * 25 * batch)
+                        else:
+                            trial(op, seconds * 25 * batch, 3680 if op == "silu" else 1280)
 
 
 if __name__ == "__main__":

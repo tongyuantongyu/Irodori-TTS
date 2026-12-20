@@ -17,10 +17,20 @@ FIELDS = {
     "upsample": "batch time c stride wide",
     "conv": "batch time c dilation pointwise wide",
     "cublaslt": "m n k version",
+    "mxfp8": "m n k",
+    "w4a8": "m n k",
+    "w4a16": "m n k",
     "swiglu": "rows",
+    "mx_swiglu": "rows",
     "qk": "rows",
     "mod_norm": "rows",
+    "int8_attention": "batch time length packed",
+    "mx_attention": "batch time length packed",
     "snake": "rows c biased",
+    "mx_center": "batch time c",
+    "mx_pointwise": "batch time c",
+    "mx_decoder": "batch time c dilation taps",
+    "w4a8_decoder": "batch time c taps dilation restore",
 }
 
 

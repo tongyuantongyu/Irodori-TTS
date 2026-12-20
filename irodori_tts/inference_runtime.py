@@ -43,8 +43,10 @@ from .conditions import Conditions
 from .config import ModelConfig
 from .dataset import pad_latents
 from .devices import (
+    ATTENTION_PRECISIONS,
     CODEC_PRECISIONS,
     MODEL_PRECISIONS,
+    QUANTIZED_DECODERS,
     default_runtime_device,
     elapsed_seconds,
     list_available_runtime_devices,
@@ -59,6 +61,7 @@ from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
 from .lora import is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
+from .model_sources import MODEL_PARTS
 from .quantization import is_torchao_quantized_state_dict
 from .reference import (
     ReferenceWavCache,
@@ -114,7 +117,7 @@ class RuntimeKey:
 
     ``checkpoint`` is a local ``.safetensors`` or ``.pt`` path (see
     :func:`download_hf_checkpoint` for a Hugging Face source). Devices are names such as
-    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``. CUDA adds FP16 on SM80+.
+    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``. CUDA adds FP16 on SM80+ and MXFP8 or W4A8 on SM12x.
     """
 
     checkpoint: str
@@ -130,7 +133,15 @@ class RuntimeKey:
     split_rare_tokens: bool = False
     low_vram: bool = False
     pin_memory: bool = True
+    attention_precision: str = "int8"
     decoder_fp32_accum: bool = True
+    text_backbone_checkpoint: str | None = None
+    caption_backbone_checkpoint: str | None = None
+    speaker_encoder_checkpoint: str | None = None
+    prefix_encoder_checkpoint: str | None = None
+    context_kv_checkpoint: str | None = None
+    duration_predictor_checkpoint: str | None = None
+    codec_encoder_checkpoint: str | None = None
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -228,6 +239,8 @@ class InferenceRuntime:
             raise ValueError("low_vram requires a CUDA model or codec device")
         if key.model_precision.strip().lower() not in MODEL_PRECISIONS:
             raise ValueError(f"model_precision must be one of {MODEL_PRECISIONS}")
+        if key.attention_precision not in ATTENTION_PRECISIONS:
+            raise ValueError(f"attention_precision must be one of {ATTENTION_PRECISIONS}")
         model_dtype = resolve_runtime_dtype(precision=key.model_precision, device=model_device)
         codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
         codec_mode = key.codec_precision.strip().lower()
@@ -246,6 +259,9 @@ class InferenceRuntime:
                 else {}
             )
             check_header(metadata, "model", key.model_precision.strip().lower())
+        overrides = {field: getattr(key, field) for field in MODEL_PARTS if getattr(key, field)}
+        if overrides and model_dtype != torch.half:
+            raise ValueError("Model component overrides require an optimized base model")
         checkpoint = load_checkpoint(key.checkpoint)
         offload_model = key.low_vram and model_device.type == "cuda"
         if (
@@ -273,6 +289,8 @@ class InferenceRuntime:
                 checkpoint,
                 key.model_precision.strip().lower(),
                 model_device,
+                attention_precision=key.attention_precision,
+                overrides=overrides,
             )
         else:
             if any(k.startswith("_packed.") for k in checkpoint.state):
@@ -289,7 +307,9 @@ class InferenceRuntime:
             dtype=codec_dtype,
             deterministic_encode=bool(key.codec_deterministic_encode),
             deterministic_decode=bool(key.codec_deterministic_decode),
+            decoder_precision=codec_mode if codec_mode in QUANTIZED_DECODERS else None,
             decoder_fp32_accum=key.decoder_fp32_accum,
+            encoder_checkpoint=key.codec_encoder_checkpoint,
         )
         if model_cfg.latent_dim != codec.latent_dim:
             raise ValueError(

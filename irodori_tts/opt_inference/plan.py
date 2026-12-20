@@ -1,5 +1,6 @@
 """Inference-only execution plan for v5 Small on CUDA."""
 
+import importlib.util
 import math
 from collections import OrderedDict
 from dataclasses import replace
@@ -8,9 +9,40 @@ import torch
 import torch.nn.functional as F
 
 from ..config import SamplingConfig
-from .kernels.core import decoder_conv, latent_attention, phase, upsample
-from .kernels.fp16 import attention as gated_attention
-from .kernels.fp16 import norm, project, qk, snake
+from .kernels.core import (
+    decoder_conv,
+    latent_attention,
+    phase,
+    upsample,
+)
+from .kernels.fp16 import attention as fp16_attention
+from .kernels.fp16 import norm as fp16_norm
+from .kernels.fp16 import project as fp16_project
+from .kernels.fp16 import qk, snake
+
+
+def project(x, weight, glu=False, gate=None, half_accum=False, b12x=False):
+    if isinstance(weight, torch.Tensor):
+        return fp16_project(x, weight, glu, gate, half_accum)
+    from .kernels.sm12x.mxfp8 import project as scaled_project
+
+    return scaled_project(x, weight, glu, gate, b12x)
+
+
+def norm(x, w, eps, *, mx_weight=None, **kwargs):
+    if mx_weight is None:
+        return fp16_norm(x, w, eps, **kwargs)
+    from .kernels.sm12x.fused import norm as packed_norm
+
+    return packed_norm(x, w, eps, mx_weight=mx_weight, **kwargs)
+
+
+def gated_attention(q, k, v, mask, combined, *, mx_weight=None):
+    if mx_weight is None:
+        return fp16_attention(q, k, v, mask, combined)
+    from .kernels.sm12x.fused import gated_attention as packed_attention
+
+    return packed_attention(q, k, v, mask, combined[..., 3840:], mx_weight=mx_weight)
 
 
 def capture(fn, args, stream, pool=None):
@@ -136,10 +168,13 @@ class LatentPlan:
         self.graph_pool = pool
         self.graphs = OrderedDict()
         self.weights = None
+        self.b12x = False
         self.use_graph = False
 
     @staticmethod
     def pack_block(block):
+        if hasattr(block, "packed"):
+            return tuple(block.packed[name].packed for name in ("qkv", "out", "up", "down"))
         a, mlp = block.attention, block.mlp
         qkv = torch.cat([layer.weight for layer in (a.wq, a.wk, a.wv, a.gate)])
         return qkv, a.wo.weight, torch.cat((mlp.w1.weight, mlp.w3.weight)), mlp.w2.weight
@@ -149,26 +184,32 @@ class LatentPlan:
         x = encoder.in_proj(latent.masked_fill(~mask[..., None], 0)) / 6.0
         residual = None
         for block, (qkv, out, up, down) in zip(encoder.blocks, self.weights, strict=True):
+            packed = not isinstance(qkv, torch.Tensor)
+            b12x = self.b12x
             ln = block.attention_norm
-            h = norm(x, ln.weight, ln.eps, residual=residual)
+            h = norm(x, ln.weight, ln.eps, residual=residual, mx_weight=qkv if packed else None)
             if residual is None:
                 residual = x
-            combined = project(h, qkv)
-            y = latent_attention(combined, block.attention, factors, mask)
+            combined = project(h, qkv, b12x=b12x)
+            y = latent_attention(
+                combined, block.attention, factors, mask, mx_weight=out if packed else None
+            )
             ln = block.mlp_norm
             h = norm(
-                project(y, out),
+                project(y, out, b12x=b12x),
                 ln.weight,
                 ln.eps,
                 residual=residual,
+                mx_weight=up if packed else None,
             )
-            x = project(project(h, up), down, glu=True)
+            x = project(project(h, up, b12x=b12x), down, glu=True, b12x=b12x)
         # Only attention mixes positions and it excludes masked keys at every layer.
         return (residual + x).masked_fill(~mask[..., None], 0)
 
     def __call__(self, encoder, latent, mask):
         if self.weights is None:
             self.weights = [self.pack_block(block) for block in encoder.blocks]
+            self.b12x = any(hasattr(block, "packed") for block in encoder.blocks) and has_b12x()
         b, t, channels = latent.shape
         width = math.ceil(t / 32) * 32
         if not self.use_graph:
@@ -212,17 +253,33 @@ def validate_model(model):
         raise ValueError("The optimized backend requires Irodori-TTS-v5-Small RF weights")
 
 
+def has_b12x():
+    return (
+        int(torch.version.cuda.split(".")[0]) >= 13
+        and importlib.util.find_spec("cutlass") is not None
+        and importlib.util.find_spec("tvm_ffi") is not None
+    )
+
+
 class Plan:
     """Packed projections and bounded replay caches for a single immutable model."""
 
+    mx_attention_layers = 0
     bucket_velocity = True
     graph_limit = 16
     target_kv_limit = 384 * 2**20
 
     @torch.no_grad()
-    def __init__(self, model, weights):
+    def __init__(self, model, precision, weights, *, attention_precision="int8"):
         validate_model(model)
+        quantize = precision in ("mxfp8", "w4a8")
         self.weights = weights
+        self.mxfp8 = quantize
+        self.b12x = precision == "mxfp8" and has_b12x()
+        self.attention_precision = attention_precision
+        if quantize and attention_precision != "fp16":
+            # The final two blocks are sensitive to rounding of the attention scores.
+            self.mx_attention_layers = len(model.blocks) - 2
         self.capture_stream = torch.cuda.Stream(device=model.device)
         # Replays are serialized. Consume or copy every output before another
         # graph reuses the intermediate allocations in this model's pool.
@@ -295,6 +352,9 @@ class Plan:
     def run(self, model, x, mods, start, allowed, cache, buffered=False, frames=None):
         """Fuse each gated residual into the following norm, updating residual in place."""
         mask = allowed[:, : x.size(1)]
+        if self.mx_attention_layers:
+            from .kernels.sm12x.mx_attention import attention as scaled_attention
+
         bounds = {} if frames is None else {"frames": frames}
         x = model.in_proj(x)
         eps = model.cfg.norm_eps
@@ -311,25 +371,39 @@ class Plan:
                 mod=True,
                 residual=residual,
                 gate=gate,
+                mx_weight=qkv if self.mxfp8 else None,
             )
             if residual is None:
                 residual = x
-            combined = project(h, qkv, half_accum=True)
-            q, k = qk(combined, block.attention, start, kv if buffered else None, **bounds)
-            if buffered:
-                v = kv[1]
+            combined = project(h, qkv, half_accum=True, b12x=self.b12x)
+            if i < self.mx_attention_layers:
+                y = scaled_attention(
+                    combined,
+                    block.attention,
+                    start,
+                    allowed,
+                    kv,
+                    out,
+                    qk_precision=self.attention_precision,
+                    **bounds,
+                )
             else:
-                v = combined[..., 2560:3840].view_as(q)
-                k = torch.cat((k, *kv[::2]), 1)
-                v = torch.cat((v, *kv[1::2]), 1)
-            y = gated_attention(
-                q,
-                k,
-                v,
-                allowed,
-                combined,
-            )
-            attention = project(y, out, half_accum=True)
+                q, k = qk(combined, block.attention, start, kv if buffered else None, **bounds)
+                if buffered:
+                    v = kv[1]
+                else:
+                    v = combined[..., 2560:3840].view_as(q)
+                    k = torch.cat((k, *kv[::2]), 1)
+                    v = torch.cat((v, *kv[1::2]), 1)
+                y = gated_attention(
+                    q,
+                    k,
+                    v,
+                    allowed,
+                    combined,
+                    mx_weight=out if self.mxfp8 else None,
+                )
+            attention = project(y, out, half_accum=True, b12x=self.b12x)
             h = norm(
                 attention,
                 mm,
@@ -337,9 +411,10 @@ class Plan:
                 mod=True,
                 residual=residual,
                 gate=am[2],
+                mx_weight=up if self.mxfp8 else None,
             )
-            x = project(h, up, half_accum=True)
-            x = project(x, down, glu=True, half_accum=True)
+            x = project(h, up, half_accum=True, b12x=self.b12x)
+            x = project(x, down, glu=True, half_accum=True, b12x=self.b12x)
             gate = mm[2]
         h = norm(x, model.out_norm.weight, eps, residual=residual, gate=gate)
         return model.out_proj(h) * mask[:, :, None]
@@ -348,7 +423,7 @@ class Plan:
         """Round target and context independently for reusable K/V buffers."""
         b, t, _ = x.shape
         padded = math.ceil(t / 32) * 32 if self.bucket_velocity else t
-        layers = len(model.blocks)
+        layers = len(model.blocks) - self.mx_attention_layers
         # Concatenated K/V must have the exact target width. Only in-place K/V
         # buffers support a context offset that changes between replays.
         buffered = 2 * layers * b * padded * 1280 * x.element_size() <= self.target_kv_limit
@@ -433,7 +508,11 @@ class VelocityBuffers:
 class VelocityGraph:
     def __init__(self, plan, model, slot, x, mods, t, width, buffered):
         b = x.size(0)
-        lengths = [t + width if buffered else width] * len(model.blocks)
+        # MXFP8 packs target keys and values directly from the QKV projection.
+        lengths = [
+            t + width if buffered and i >= plan.mx_attention_layers else width
+            for i in range(len(model.blocks))
+        ]
         buf = plan._velocity_buffers(slot, x, mods, t, width, lengths)
         self.buffers = buf
         self.x = buf.x[: b * t].view(b, t, x.size(2))
@@ -452,7 +531,8 @@ class VelocityGraph:
         self.graph = None
 
     def condition(self, start, allowed, cache, t):
-        # Place padding last so attention reductions keep their original boundaries.
+        # Keep [target, context, padding] contiguous so MXFP8 V blocks and
+        # attention reductions retain their boundaries at the actual length.
         if self.frames is not None:
             self.frames.fill_(t)
         self.x[:, t:].zero_()
@@ -533,6 +613,10 @@ class ChannelsLastConv(torch.nn.Module):
         self.wide_upsample = c == 96 or decoder_fp32_accum
 
     def forward(self, x, *, bias=True):
+        if hasattr(self, "restore"):
+            from .kernels.sm12x.mx_synthesis import synthesis
+
+            return synthesis(x, self, bias=bias)
         if (
             self.fast_upsample
             and bias
@@ -590,6 +674,10 @@ class SnakeResidual(torch.nn.Module):
 
     def forward(self, x):
         first, conv, second, out = self.block
+        if hasattr(conv, "mx_data"):
+            from .kernels.sm12x.mx_decoder import residual
+
+            return residual(x, self.block)
         if (
             self.fused_decoder
             and x.is_cuda

@@ -42,9 +42,20 @@ class ProfileTests(unittest.TestCase):
                 self.assertIsNone(profile.lookup(0, (*sig[:-1], 130900)))
             self.assertIsNone(profile.lookup(0, ("cublaslt", 170, 7360, 1280, 130800)))
 
+    def test_mx_shape_boundaries(self):
+        with patch.object(profile, "identify", return_value=DESKTOP):
+            for m, tile in [(256, 0), (257, 64), (512, 64), (513, 0), (752, 128), (1136, 64)]:
+                self.assertEqual(profile.lookup(0, ("mxfp8", m, 1280, 3680)), tile)
+            self.assertEqual(profile.lookup(0, ("w4a8", 1408, 7360, 1280)), 128)
+            self.assertEqual(profile.lookup(0, ("w4a8", 1407, 7360, 1280)), 64)
+            self.assertEqual(profile.lookup(0, ("w4a16", 32, 768, 3072)), (16, 32, 2))
+            self.assertEqual(profile.lookup(0, ("w4a16", 64, 6144, 768)), (32, 32, 2))
+
     def test_fusion_and_qk_profiles(self):
         with patch.object(profile, "identify", return_value=DESKTOP):
-            for op, threads in (("qk", 128), ("swiglu", 64), ("mod_norm", 320)):
+            for op in ("int8_attention", "mx_attention"):
+                self.assertEqual(profile.lookup(0, (op, 3, 750, 896, True)), (64, 4, 3))
+            for op, threads in (("qk", 128), ("swiglu", 64), ("mx_swiglu", 64), ("mod_norm", 320)):
                 self.assertEqual(profile.lookup(0, (op, 1125)), threads)
                 self.assertEqual(profile.lookup(0, (op, 160)), 0)
             self.assertEqual(profile.lookup(0, ("mod_norm", 750)), 0)
@@ -52,7 +63,13 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, ("mod_norm", 1125), (0, 2, 8)), 8)
             attn = ("attention", 3, 375, 448, 20, False, False)
             self.assertEqual(profile.lookup(0, attn), "cute")
+            self.assertEqual(
+                profile.lookup(0, ("attention", 3, 768, 864, 20, False, False)), "cute"
+            )
             self.assertEqual(profile.lookup(0, attn, ((64, 4, 3),)), (64, 4, 3))
+            self.assertEqual(profile.lookup(0, ("mx_center", 1, 45000, 384)), (0, 2))
+            self.assertEqual(profile.lookup(0, ("mx_center", 1, 90000, 384)), (2, 1))
+            self.assertEqual(profile.lookup(0, ("mx_center", 1, 4500, 768), ((4, 1),)), (4, 1))
 
     def test_invalid_and_duplicate_profiles(self):
         with TemporaryDirectory() as folder:

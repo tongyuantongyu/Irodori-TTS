@@ -145,7 +145,11 @@ the checkpoint and the codec are required. The output length is predicted automa
 uv run --no-sync python gradio_app.py --server-name 0.0.0.0 --server-port 7860
 ```
 
-Open `http://localhost:7860`. The page loads `Aratako/Irodori-TTS-v5-Small` by default
+Open `http://localhost:7860`. To switch between installed weights, pass
+`--model-sources PATH` or place a [local source list](docs/inference.md#local-weight-sources-in-gradio)
+named `model_sources.json` in the working directory.
+
+Without a list, the page loads `Aratako/Irodori-TTS-v5-Small` by default
 (`--checkpoint` selects another repository or a local file) and exposes the same settings
 as the command line, with tag buttons and tag suggestions for the text and inputs for continuation, LoRA
 adapters and Speaker Inversion embeddings.
@@ -158,7 +162,8 @@ how to choose reference audio and how to adjust the guidance; every option is de
 [docs/parameters.md](docs/parameters.md#inference-runtimekey-samplingrequest-and-inferpy-options).
 
 For v5 Small RF on NVIDIA GPUs, see [optimized CUDA inference](docs/inference.md#optimized-cuda-inference)
-and the [weight export guide](quantization/README.md). Choose FP16 on SM80 or newer. The model and codec can use different precisions.
+and the [weight export guide](quantization/README.md). Choose FP16 on SM80 or newer,
+or MXFP8 and W4A8 on SM12x. The model and codec can use different precisions.
 
 ### Choosing the voice
 

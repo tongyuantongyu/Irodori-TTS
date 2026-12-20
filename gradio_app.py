@@ -28,7 +28,13 @@ import gradio as gr
 from irodori_tts.checkpoint import meanflow_supports_voice_caption
 from irodori_tts.codec import FRAMES_PER_SECOND
 from irodori_tts.config import SamplingConfig
-from irodori_tts.devices import CODEC_PRECISIONS, MODEL_PRECISIONS, OPT_PRECISIONS
+from irodori_tts.devices import (
+    ATTENTION_PRECISIONS,
+    CODEC_PRECISIONS,
+    MODEL_PRECISIONS,
+    OPT_PRECISIONS,
+    QUANTIZED_DECODERS,
+)
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -41,6 +47,14 @@ from irodori_tts.inference_runtime import (
     list_available_runtime_devices,
     list_available_runtime_precisions,
     save_wav,
+)
+from irodori_tts.model_sources import (
+    CODEC_PARTS,
+    MANUAL,
+    MODEL_PARTS,
+    PARTS,
+    ModelSources,
+    file_precisions,
 )
 from irodori_tts.request import (
     DEFAULT_MEANFLOW_STEPS,
@@ -214,7 +228,10 @@ def _setting(values: Values, name: str) -> Any:
 
 def build_runtime_key(values: Values, *, checkpoint_path: str) -> RuntimeKey:
     """The runtime key the model controls describe, for an already resolved checkpoint."""
-    return RuntimeKey(checkpoint=checkpoint_path, **{name: values[name] for name in KEY_FIELDS})
+    settings = {name: values[name] for name in KEY_FIELDS}
+    for field in PARTS:
+        settings[field] = settings[field] or None
+    return RuntimeKey(checkpoint=checkpoint_path, **settings)
 
 
 def _speaker_fields(values: Values) -> dict[str, Any]:
@@ -341,6 +358,12 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
     lines = [
         "Loaded." if loaded_now else "Already loaded.",
         f"checkpoint: {key.checkpoint}",
+        f"codec: {key.codec_repo}",
+        *(
+            f"{label} from {getattr(key, field)}"
+            for field, label in PARTS.items()
+            if getattr(key, field)
+        ),
         f"model: {traits.kind}, default steps {traits.default_steps}, "
         f"up to {traits.max_seconds:g} s per generation",
         f"devices: model {key.model_device} ({key.model_precision}), "
@@ -682,65 +705,176 @@ def _optional_number(label: str, *, placeholder: str) -> gr.Textbox:
     return gr.Textbox(label=label, value="", placeholder=placeholder, max_lines=1)
 
 
+def _precision_options(variants, device, current, path=None, component="model"):
+    if variants is None and path:
+        local = Path(path.strip()).expanduser()
+        if local.is_file():
+            variants = file_precisions(local, component)
+        elif component == "codec" and local.suffix.lower() != ".safetensors":
+            # Codec repositories supply weights.pth, including the LFM fast decoder.
+            variants = ("fp32", "bf16")
+        elif component == "model" and path.strip() == DEFAULT_HF_CHECKPOINT:
+            variants = ("fp32", "bf16")
+    available = list_available_runtime_precisions(device)
+    choices = available if variants is None else [p for p in variants if p in available]
+    value = current if current in choices else next(iter(choices), None)
+    return {
+        "choices": choices,
+        "value": value,
+        "interactive": len(choices) > 1,
+        "info": "" if choices else "No compatible weights on this device. Change source or device.",
+    }
+
+
+def _build_weight_selector(
+    c: dict[str, Any],
+    sources: ModelSources,
+    *,
+    role: str,
+    path: str,
+    precision: str | None,
+    attention_precision: str = KEY_DEFAULTS["attention_precision"],
+    decoder_fp32_accum: bool = KEY_DEFAULTS["decoder_fp32_accum"],
+) -> None:
+    is_codec = role == "codec"
+    label = role.title()
+    table = sources.codecs if is_codec else sources.models
+    device = default_runtime_device()
+    available = list_available_runtime_precisions(device)
+    initial = next(
+        (name for name, variants in table.items() if any(p in available for p in variants)),
+        MANUAL,
+    )
+    if initial == MANUAL:
+        if precision is None:
+            precision = "fp16" if path.strip().endswith(".safetensors") else "fp32"
+        if precision not in available:
+            raise ValueError(f"{label} precision {precision} unavailable on {device}")
+    options = _precision_options(table.get(initial), device, precision, path, role)
+    choices = sources.part_choices(is_codec)
+    modes = OPT_PRECISIONS if is_codec else QUANTIZED_DECODERS
+
+    source = c[role + "_source"] = gr.Dropdown(
+        label=f"{label} source",
+        choices=[*table, MANUAL],
+        value=initial,
+        visible=bool(table),
+        filterable=False,
+    )
+    manual = c["codec_repo" if is_codec else "checkpoint_source"] = gr.Textbox(
+        label=f"{label} file or Hugging Face repository",
+        placeholder="weights.pth, codec.safetensors or owner/repo"
+        if is_codec
+        else "model.safetensors, checkpoint.pt or owner/repo",
+        value=path,
+        visible=initial == MANUAL,
+        max_lines=1,
+    )
+    with gr.Row():
+        mode = c[role + "_precision"] = gr.Dropdown(
+            label=f"{label} precision", filterable=False, **options
+        )
+        target = c[role + "_device"] = gr.Dropdown(
+            label=f"{label} device",
+            choices=list_available_runtime_devices(),
+            value=device,
+            filterable=False,
+        )
+    if is_codec:
+        extra = c["decoder_fp32_accum"] = gr.Checkbox(
+            label="Decoder FP32 accumulation",
+            info="Reduce rounding noise in sensitive decoder convolutions.",
+            value=decoder_fp32_accum,
+            visible=options["value"] in modes,
+        )
+    else:
+        extra = c["attention_precision"] = gr.Dropdown(
+            label="Attention precision",
+            choices=list(ATTENTION_PRECISIONS),
+            value=attention_precision,
+            info="INT8 and MXFP8 select query and key precision with MXFP8 probabilities and values.",
+            visible=options["value"] in modes,
+        )
+    with gr.Accordion(
+        f"Override {role} components",
+        open=False,
+        visible=bool(choices) and options["value"] in OPT_PRECISIONS,
+    ) as overrides:
+        parts = CODEC_PARTS if is_codec else MODEL_PARTS
+        with gr.Row():
+            for field, title in parts.items():
+                c[field] = gr.Dropdown(
+                    label=title,
+                    choices=[("Inherit", ""), *sources.part_choices(is_codec, part=field)],
+                    value="",
+                    min_width=220,
+                )
+
+    @_readable_errors
+    def refresh(name, device, current, path):
+        variants = None if name == MANUAL else table[name]
+        options = _precision_options(variants, device, current, path, role)
+        selected = options["value"]
+        return [
+            gr.update(**options),
+            gr.update(visible=name == MANUAL),
+            gr.update(visible=selected in modes),
+            gr.update(visible=bool(choices) and selected in OPT_PRECISIONS),
+        ]
+
+    # During a switch the browser can still send the previous precision. Treat it
+    # as a preference here. Load and Generate validate the final selection.
+    gr.on(
+        triggers=[source.input, target.input, manual.blur, mode.input],
+        fn=refresh,
+        inputs=[source, target, mode, manual],
+        outputs=[mode, manual, extra, overrides],
+        preprocess=False,
+        trigger_mode="always_last",
+        show_progress="hidden",
+        api_visibility="private",
+    )
+
+
 def _build_model_section(
     c: dict[str, Any],
     w: dict[str, Any],
     *,
+    sources: ModelSources,
     checkpoint: str,
     codec_repo: str,
     model_precision: str,
+    attention_precision: str,
+    decoder_fp32_accum: bool,
     codec_precision: str | None,
 ) -> None:
-    devices = list_available_runtime_devices()
-    device = default_runtime_device()
-    available = list_available_runtime_precisions(device)
-    precisions = [p for p in available if p in MODEL_PRECISIONS]
-    if model_precision not in precisions:
-        raise ValueError(f"Model precision {model_precision} unavailable on {device}")
-    codec_precisions = [p for p in available if p in CODEC_PRECISIONS]
-    if codec_precision is None:
-        codec_precision = "fp16" if model_precision in OPT_PRECISIONS else "fp32"
-    if codec_precision not in codec_precisions:
-        raise ValueError(f"Codec precision {codec_precision} unavailable on {device}")
-    with gr.Accordion("Model", open=True):
+    with gr.Accordion("Model and codec", open=True):
         with gr.Row():
-            c["checkpoint_source"] = gr.Textbox(
-                label="Checkpoint",
-                info="Local .safetensors / .pt path, or a Hugging Face repo id "
-                "(owner/repo or owner/repo/subfolder).",
-                value=checkpoint,
-                scale=3,
-            )
+            with gr.Column():
+                _build_weight_selector(
+                    c,
+                    sources,
+                    role="model",
+                    path=checkpoint,
+                    precision=model_precision,
+                    attention_precision=attention_precision,
+                )
+            with gr.Column():
+                _build_weight_selector(
+                    c,
+                    sources,
+                    role="codec",
+                    path=codec_repo,
+                    precision=codec_precision,
+                    decoder_fp32_accum=decoder_fp32_accum,
+                )
+        with gr.Accordion("Codec, tokenizer and LoRA options", open=False):
             c["lora_adapter"] = gr.Textbox(
                 label="LoRA adapter directory (optional)",
-                info="Applied at generation time; blank runs the base model.",
+                info="Use a merged export for optimized inference.",
                 value="",
-                scale=2,
-            )
-        with gr.Row():
-            c["model_device"] = gr.Dropdown(label="Model device", choices=devices, value=device)
-            c["model_precision"] = gr.Dropdown(
-                label="Model precision",
-                choices=precisions,
-                value=model_precision,
-            )
-            c["codec_device"] = gr.Dropdown(label="Codec device", choices=devices, value=device)
-            c["codec_precision"] = gr.Dropdown(
-                label="Codec precision",
-                choices=codec_precisions,
-                value=codec_precision,
-            )
-        with gr.Accordion("Codec and tokenizer options", open=False):
-            c["codec_repo"] = gr.Textbox(
-                label="Codec",
-                info="Hugging Face repo id or local weights file.",
-                value=codec_repo,
             )
             with gr.Row():
-                c["decoder_fp32_accum"] = gr.Checkbox(
-                    label="FP32 decoder accumulation",
-                    value=KEY_DEFAULTS["decoder_fp32_accum"],
-                )
                 c["codec_deterministic_encode"] = gr.Checkbox(
                     label="Deterministic codec encode",
                     value=KEY_DEFAULTS["codec_deterministic_encode"],
@@ -769,27 +903,6 @@ def _build_model_section(
             w["load_button"] = gr.Button("Load model")
             w["unload_button"] = gr.Button("Unload model")
         w["status"] = gr.Textbox(label="Model status", value="No model loaded.", interactive=False)
-
-    for device_control, precision_control in (
-        (c["model_device"], c["model_precision"]),
-        (c["codec_device"], c["codec_precision"]),
-    ):
-        device_control.change(
-            _precision_choices if device_control is c["model_device"] else _codec_precision_choices,
-            inputs=[device_control],
-            outputs=[precision_control],
-            api_visibility="private",
-        )
-
-
-def _precision_choices(device: str):
-    choices = [p for p in list_available_runtime_precisions(device) if p in MODEL_PRECISIONS]
-    return gr.update(choices=choices, value=choices[0])
-
-
-def _codec_precision_choices(device: str):
-    choices = [p for p in list_available_runtime_precisions(device) if p in CODEC_PRECISIONS]
-    return gr.update(choices=choices, value=choices[0])
 
 
 def _build_text_section(c: dict[str, Any]) -> None:
@@ -1149,13 +1262,17 @@ def candidate_updates(paths: list[str]) -> list[Any]:
 
 def build_ui(
     *,
+    model_sources: str | Path | None = None,
     checkpoint: str = DEFAULT_HF_CHECKPOINT,
     output_dir: str | Path = "gradio_outputs",
     codec_repo: str = KEY_DEFAULTS["codec_repo"],
     model_precision: str = "fp32",
+    attention_precision: str = KEY_DEFAULTS["attention_precision"],
+    decoder_fp32_accum: bool = KEY_DEFAULTS["decoder_fp32_accum"],
     codec_precision: str | None = None,
 ) -> tuple[gr.Blocks, dict[str, Any]]:
     """The page and its named controls."""
+    sources = ModelSources.read(model_sources) if model_sources else ModelSources({}, {})
     # c: the controls whose values the actions read, by name; w: the other widgets.
     c: dict[str, Any] = {}
     w: dict[str, Any] = {}
@@ -1171,9 +1288,12 @@ def build_ui(
         _build_model_section(
             c,
             w,
+            sources=sources,
             checkpoint=checkpoint,
             codec_repo=codec_repo,
             model_precision=model_precision,
+            attention_precision=attention_precision,
+            decoder_fp32_accum=decoder_fp32_accum,
             codec_precision=codec_precision,
         )
         _build_text_section(c)
@@ -1187,7 +1307,7 @@ def build_ui(
         widgets = {**c, **w}
 
         def named(data: dict) -> dict[str, Any]:
-            return {name: data[component] for name, component in c.items()}
+            return sources.resolve({name: data[component] for name, component in c.items()})
 
         @_readable_errors
         def on_load(data: dict):
@@ -1264,9 +1384,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir", default="gradio_outputs", help="Directory the generated WAVs are saved to."
     )
+    parser.add_argument(
+        "--model-sources",
+        type=Path,
+        default=Path("model_sources.json") if Path("model_sources.json").is_file() else None,
+        help="Local JSON file listing named sets of model and codec weights.",
+    )
     parser.add_argument("--codec-repo", default=KEY_DEFAULTS["codec_repo"])
     parser.add_argument("--codec-precision", choices=CODEC_PRECISIONS)
     parser.add_argument("--model-precision", choices=MODEL_PRECISIONS, default="fp32")
+    parser.add_argument(
+        "--attention-precision",
+        choices=ATTENTION_PRECISIONS,
+        default=KEY_DEFAULTS["attention_precision"],
+    )
+    parser.add_argument(
+        "--decoder-fp32-accum",
+        action=argparse.BooleanOptionalAction,
+        default=KEY_DEFAULTS["decoder_fp32_accum"],
+    )
     parser.add_argument("--server-name", default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=7860)
     parser.add_argument("--share", action="store_true")
@@ -1291,10 +1427,13 @@ def launch_options(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> None:
     args = build_parser().parse_args()
     demo, _ = build_ui(
+        model_sources=args.model_sources,
         checkpoint=args.checkpoint,
         output_dir=args.output_dir,
         codec_repo=args.codec_repo,
         model_precision=args.model_precision,
+        attention_precision=args.attention_precision,
+        decoder_fp32_accum=args.decoder_fp32_accum,
         codec_precision=args.codec_precision,
     )
     demo.queue(default_concurrency_limit=1)

@@ -8,7 +8,10 @@ import time
 
 import torch
 
-OPT_PRECISIONS = ("fp16",)
+QK_PRECISIONS = ("int8", "mxfp8")
+ATTENTION_PRECISIONS = ("fp16", *QK_PRECISIONS)
+QUANTIZED_DECODERS = ("mxfp8", "w4a8")
+OPT_PRECISIONS = ("fp16", *QUANTIZED_DECODERS)
 MODEL_PRECISIONS = CODEC_PRECISIONS = ("fp32", "bf16", *OPT_PRECISIONS)
 
 
@@ -16,6 +19,8 @@ def _optimized_modes(device: torch.device) -> tuple[str, ...]:
     if device.type != "cuda" or not torch.version.cuda:
         return ()
     major, _ = torch.cuda.get_device_capability(device)
+    if major == 12:
+        return OPT_PRECISIONS
     return ("fp16",) if major >= 8 else ()
 
 
@@ -93,7 +98,7 @@ def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtyp
     mode = str(precision).strip().lower()
     if mode in OPT_PRECISIONS:
         if mode not in _optimized_modes(device):
-            required = "SM80 or newer"
+            required = "SM80 or newer" if mode == "fp16" else "SM12x"
             raise ValueError(f"{mode} requires an NVIDIA CUDA device with {required}")
         return torch.float16
     if mode == "fp32":
