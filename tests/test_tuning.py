@@ -24,6 +24,18 @@ DESKTOP = profile.Device("GeForce RTX 5080", (12, 0), 84)
 
 
 class ProfileTests(unittest.TestCase):
+    def test_projection_order_depends_on_activation_footprint(self):
+        from irodori_tts.kernels.tuning import projection_orders
+
+        props = SimpleNamespace(L2_cache_size=48 << 20)
+        with patch.object(torch.cuda, "get_device_properties", return_value=props):
+            x = torch.empty(25, 1024, 1024, device="meta", dtype=torch.half)
+            self.assertEqual(projection_orders(x[:7], 1280), (0,))
+            self.assertEqual(projection_orders(x[:8], 1280), (0, 1))
+            self.assertEqual(projection_orders(x[:24], 1280), (1, 0))
+            self.assertEqual(projection_orders(x.to(torch.bfloat16), 1280), (1,))
+            self.assertEqual(projection_orders(x, 32768), (0,))
+
     def tearDown(self):
         profile.lookup.cache_clear()
         profile._profiles.cache_clear()
@@ -55,6 +67,24 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig(640), (TORCH,)), TORCH)
             self.assertIsNone(profile.lookup(0, sig(640, half=False)))
             self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, True)))
+
+    def test_projection_order_survives_profile_export_and_cache_boundaries(self):
+        sig = ("gemm", "fp16", 8192, 1280, 3680, True)
+        tile = ("triton", (128, 128))
+        row = ("triton", (128, 128, 0))
+        column = ("triton", (128, 128, 1))
+
+        def options(orders):
+            return profile.projection_options("gemm", (CUBLAS, tile), orders)
+
+        self.assertEqual(options((1, 0)), (CUBLAS, column, row))
+        with self.generated_profile([(sig, row)]):
+            self.assertEqual(profile.lookup(0, sig, options((1, 0))), row)
+            self.assertEqual(profile.lookup(0, sig, options((1,))), column)
+            self.assertEqual(profile.lookup(0, sig, options((0,))), tile)
+        profile.lookup.cache_clear()
+        with self.generated_profile([(sig, tile)]):
+            self.assertEqual(profile.lookup(0, sig, options((1, 0))), column)
 
     def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
         def sig(m):
@@ -229,6 +259,7 @@ class ProfileTests(unittest.TestCase):
                 {"backend": "cutedsl"},
                 {"backend": "triton", "param": [64]},
                 {"backend": "triton", "param": [64, False]},
+                {"backend": "triton", "param": [64, 64, 2]},
                 {"backend": "triton_split", "param": [64, 64, 1]},
                 {"param": None},
                 {"when": {"fp16_accum": 1}},
@@ -276,8 +307,15 @@ class ProjectionTimingTests(unittest.TestCase):
 
         # Keep both captures alive so a released pool cannot be recycled between trials.
         with patch.object(torch.cuda, "CUDAGraph", record_graph):
-            for option in (1, 2):
-                autotune._measure(lambda n: x + n, option, projection=True)
+            for rows, launches in ((64, 8), (8192, 1)):
+                calls = []
+
+                def run(n, calls=calls):
+                    calls.append(n)
+                    return x + n
+
+                autotune._measure(run, 1, rows=rows)
+                self.assertEqual(len(calls), 1 + launches)
         self.assertGreaterEqual(len(graphs), 2)
         self.assertEqual(len({graph.pool() for graph in graphs}), 1)
 

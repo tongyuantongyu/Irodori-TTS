@@ -26,7 +26,7 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 16
+KERNEL_REVISION = 17
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
@@ -179,8 +179,8 @@ def _projection_resources(device):
     return stream, owner
 
 
-def _measure(run, option, *, projection=False):
-    if not projection:
+def _measure(run, option, *, rows=None):
+    if rows is None:
         run(option)
         return _time_launches(lambda: run(option))
 
@@ -190,7 +190,10 @@ def _measure(run, option, *, projection=False):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run(option)
+        # A single large launch already amortizes graph replay overhead.
         repeats = run.repeats if isinstance(run, ProjectionTrial) else 8
+        if rows >= 8192:
+            repeats = 1
         graph = torch.cuda.CUDAGraph()
         graph.capture_begin(pool=owner.pool(), capture_error_mode="thread_local")
         try:
@@ -220,7 +223,7 @@ def _choose(device, signature, options, run):
     for option in options:
         try:
             if signature[0] in ("gemm", "swiglu", "qkvg"):
-                timings[option] = _measure(run, option, projection=True)
+                timings[option] = _measure(run, option, rows=signature[2])
             else:
                 timings[option] = _measure(run, option)
         except OutOfResources:
