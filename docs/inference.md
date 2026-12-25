@@ -554,16 +554,24 @@ layouts and encoder paths that use standard attention.
 The fused kernels need compiling before use, which can add several seconds to
 the first request.
 
-On Hopper (SM90) and datacenter Blackwell (SM100 and SM103), FP16 and BF16
-sampling graphs prefer FlashAttention 3 and 4 respectively. If the external
+On Hopper (SM90), v5 Small can run packed FP16 and BF16 sampling with
+CuTe DSL, including paged attention with the output gate. FlashAttention 3
+is a fallback for unsupported layouts or missing CuTe DSL, not a tuning
+candidate. The bundled H200 profile covers batches of one and eight requests.
+It also selects RMS normalization, Q/K/V/gate and SwiGLU projections, and
+full DACVAE decoder kernels. Both packed projection kernels use FP32 accumulation.
+
+Datacenter Blackwell (SM100 and SM103) prefers FlashAttention 4. If the external
 kernel is unavailable, the runtime uses PyTorch attention. The audio encoders
-also retain their standard attention path on these devices.
+retain their standard attention path on these devices.
 
 ### Triton
 
 Triton provides the core CUDA graph kernels, including normalization, rotary
 embeddings, gated attention and duration prediction. The full DACVAE codec
-also uses Triton for upsampling and convolutions. On Linux, install the
+also uses Triton for upsampling and convolutions. On NVIDIA GPUs its
+dense Snake activation uses approximate FP32 sine, so samples can
+differ slightly from the portable sine implementation. On Linux, install the
 `cu128` or `cu132` extra. On Windows x64, use `uv sync --extra cu132` to
 include Triton. Without Triton, use the original codec weights and expect
 inference to run without graph replay.
@@ -573,9 +581,11 @@ inference to run without graph replay.
 CuTe DSL adds candidates for gated attention, query and key normalization
 with rotary embeddings, fused SwiGLU and the codec's Snake activation.
 On SM90 and newer GPUs it can also fuse the two convolutions in each
-96-channel DACVAE residual block. With FP16 model accumulation enabled,
-these GPUs can use CuTe DSL for projection GEMMs, fused QKVG and
-TMA-fed SwiGLU. The runtime considers these kernels
+96-channel DACVAE residual block. Hopper also uses CuTe DSL for packed
+sampling, decoder upsampling, dilated and pointwise convolutions and
+the final mono output. On SM12x, FP16 model accumulation enables
+additional projection GEMMs, fused QKVG and TMA-fed SwiGLU.
+The runtime considers these kernels
 automatically when the packages and tensor layout allow it.
 To try them, run `uv pip install 'nvidia-cutlass-dsl[cu13]==4.9.0' apache-tvm-ffi`
 after syncing `cu132`.
@@ -586,8 +596,9 @@ after syncing `cu132`.
   sampling graphs can use it for variable-length inputs when fused and paged
   attention are unavailable.
 - **FlashAttention 3** is included in both CUDA extras on Linux x86-64.
-  On Ampere, Ada and Hopper, the runtime tests the installed kernel on the
-  device before using it for audio encoders or paged sampling. On Windows
+  On Ampere, Ada and Hopper, the runtime tests the installed kernel before
+  using it. On Hopper, supported audio and text encoders prefer PyTorch's
+  variable-length attention, with FlashAttention 3 as a fallback. On Windows
   x64, use PyTorch's built-in FlashAttention 2 with `cu132`.
 - **FlashAttention 4** enables paged sampling and variable-length attention
   for supported Blackwell layouts. On Linux or Windows x64, run

@@ -637,6 +637,7 @@ See the [tuning guide](tuning.md#adding-a-gpu-profile) for the workloads and val
 | `--export` | (required) | New JSON file for the current GPU. Parent directories are created automatically. |
 | `--device` | `cuda` | CUDA device to measure or export, for example `cuda:1`. |
 | `--tune` | - | Run the `quick` FP16 sweep or the `full` sweep across supported modes. Both export range rules. Omit to export existing SQLite measurements. |
+| `--batch-size` | `1` | Positive request batch sizes to measure with `--tune`, before guidance expansion. For example, `--batch-size 1 8` covers both sizes in one profile. |
 | `--generalize` | `False` | Extend cached measurements to nearby shapes when exporting without a sweep. |
 
 ## Environment variables

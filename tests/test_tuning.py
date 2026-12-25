@@ -117,6 +117,19 @@ class ProfileTests(unittest.TestCase):
                 profile.lookup(0, ("attention", "fp16", 1, 160, 160, 12, True, False))
             )
 
+    def test_packed_rms_and_attention_keep_distinct_launches(self):
+        rms = ("modulated_rms", "bf16", 384, 1280, True, True)
+        attention = ("paged_attention", "bf16", 3, 128, 224, 384, True)
+        with self.generated_profile([(rms, ("cutedsl", (5,))), (attention, CUTE64)]):
+            self.assertEqual(
+                profile.lookup(0, ("modulated_rms", "bf16", 512, 1280, True, True)),
+                ("cutedsl", (5,)),
+            )
+            self.assertIsNone(profile.lookup(0, (*rms[:-2], False, False)))
+            self.assertEqual(profile.lookup(0, attention), CUTE64)
+            self.assertIsNone(profile.lookup(0, (*attention[:-2], 320, True)))
+            self.assertIsNone(profile.lookup(0, (*attention[:-1], False)))
+
     def test_decoder_generalizes_lengths_and_keeps_arithmetic_and_layout(self):
         tile = ("triton", (128, 64, 32))
         with self.generated_profile(
@@ -273,6 +286,48 @@ class ProfileTests(unittest.TestCase):
                 ):
                     profile.read_profile(path)
 
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+    def test_hopper_projection_orders_follow_device_l2(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        small, large = torch.device("cuda:98"), torch.device("cuda:99")
+        props = {
+            small: SimpleNamespace(L2_cache_size=30 << 20),
+            large: SimpleNamespace(L2_cache_size=60 << 20),
+        }
+        for fn in (f16._hopper_orders, f16._hopper_glu_tiles, f16._hopper_qkvg_options):
+            fn.cache_clear()
+            self.addCleanup(fn.cache_clear)
+        with patch.object(torch.cuda, "get_device_properties", side_effect=props.__getitem__):
+            for device, rows, orders in (
+                (large, 768, (0,)),
+                (large, 8191, (0, 1)),
+                (small, 8191, (1, 0)),
+                (large, 8192, (1, 0)),
+                (small, 12288, (1,)),
+                (large, 12288, (1, 0)),
+                (large, 24575, (1, 0)),
+                (large, 24576, (1,)),
+            ):
+                with self.subTest(device=device, rows=rows):
+                    glu = f16._hopper_glu_tiles(device, rows)
+                    options = f16._hopper_qkvg_options(device, rows)
+                    qkvg = [tile for backend, tile in options if backend == "sm90_cute"]
+                    for tiles in (glu, qkvg):
+                        self.assertEqual(tuple(dict.fromkeys(t[-1] for t in tiles)), orders)
+                    self.assertIn(("gemm", ()), options)
+
+    def test_hopper_projection_traversal_is_part_of_the_winner(self):
+        for op in ("qkvg", "swiglu"):
+            sig = (op, "bf16", 36032, False)
+            row = ("sm90_cute", (128, 128, 3, 0))
+            column = ("sm90_cute", (128, 128, 3, 1))
+            with self.subTest(op=op), self.generated_profile([(sig, column)]):
+                self.assertEqual(profile.lookup(0, sig, (row, column)), column)
+                self.assertIsNone(profile.lookup(0, sig, (row,)))
+                with self.assertRaisesRegex(ValueError, "column order"):
+                    profile.document(DESKTOP, {}, [(sig, ("sm90_cute", (128, 128, 3, 2)))])
+
     def test_invalid_and_duplicate_profiles(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "a.json"
@@ -293,7 +348,7 @@ class ProfileTests(unittest.TestCase):
     "requires CUDA and Triton",
 )
 class ProjectionTimingTests(unittest.TestCase):
-    def test_projection_timing_reuses_graph_pool(self):
+    def test_projection_and_decoder_timing_reuse_graph_pool(self):
         from irodori_tts.kernels.tuning import autotune
 
         x = torch.ones(64, 1280, device="cuda")
@@ -305,7 +360,7 @@ class ProjectionTimingTests(unittest.TestCase):
             graphs.append(graph)
             return graph
 
-        # Keep both captures alive so a released pool cannot be recycled between trials.
+        # Keep captures alive so a released pool cannot be recycled between trials.
         with patch.object(torch.cuda, "CUDAGraph", record_graph):
             for rows, launches in ((64, 8), (8192, 1)):
                 calls = []
@@ -316,7 +371,8 @@ class ProjectionTimingTests(unittest.TestCase):
 
                 autotune._measure(run, 1, rows=rows)
                 self.assertEqual(len(calls), 1 + launches)
-        self.assertGreaterEqual(len(graphs), 2)
+            autotune._measure(lambda n: x + n, 1, repeats=3)
+        self.assertGreaterEqual(len(graphs), 3)
         self.assertEqual(len({graph.pool() for graph in graphs}), 1)
 
     def test_projection_trial_rotates_weights_when_memory_allows(self):
@@ -384,6 +440,38 @@ class TuningTests(unittest.TestCase):
     def run_kernel(self, options=(TORCH, CUBLAS)):
         return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
 
+    def test_batched_sweep_covers_live_and_padded_cfg_layouts(self):
+        from irodori_tts.kernels.tuning.sweep import Sweep
+
+        sweep = Sweep(self.x.device, self.x.dtype, True, (1, 8))
+        layouts = list(sweep.paged_layouts())
+        # 8 requests at 25 Hz, not 8 independently padded latent sequences.
+        self.assertIn((8, 24, 1504, 1500, 36032), layouts)
+        self.assertIn((8, 24, 1504, 1504, 36096), layouts)
+        self.assertIn((8, 16, 1504, 1500, 24000), layouts)
+        self.assertIn((8, 8, 1504, 1500, 12032), layouts)
+        self.assertIn((1, 1, 1504, 1500, 1504), layouts)
+        self.assertIn((8, 32, 128, 125, 4032), layouts)
+        self.assertTrue({tokens for *_, tokens in layouts}.issubset(sweep.packed_rows()))
+        self.assertEqual(len(layouts), len({(b, t, n) for _, b, t, _, n in layouts}))
+
+    def test_invalid_batch_sizes_are_not_exported(self):
+        path = self.folder / "invalid.json"
+        for args in (
+            ["--tune", "quick", "--batch-size", "8", "0"],
+            ["--tune", "full", "--batch-size", "-1"],
+            ["--batch-size", "8"],
+        ):
+            with (
+                self.subTest(args=args),
+                patch("sys.argv", ["tuning", *args, "--export", str(path)]),
+                patch("sys.stderr"),
+                self.assertRaises(SystemExit) as error,
+            ):
+                self.tuning.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertFalse(path.exists())
+
     def test_quick_sweep_exports_only_its_workload_even_on_cache_hits(self):
         from irodori_tts.kernels.tuning import sweep
 
@@ -397,7 +485,9 @@ class TuningTests(unittest.TestCase):
         os.environ["IRODORI_AUTOTUNE"] = "off"
         path = self.folder / "sweep.json"
         with (
-            patch.object(sweep, "run", side_effect=lambda device, full: self.run_kernel()) as run,
+            patch.object(
+                sweep, "run", side_effect=lambda device, full, batches: self.run_kernel()
+            ) as run,
             patch.object(torch.version, "cuda", "13.4"),
             patch.object(torch.cuda, "is_available", return_value=True),
             patch(
@@ -407,7 +497,7 @@ class TuningTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             self.tuning.main()
-        run.assert_called_once_with(self.x.device, False)
+        run.assert_called_once_with(self.x.device, False, (1,))
         self.measure.assert_not_called()
         _, rules = profile.read_profile(path)
         self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {1280})

@@ -8,7 +8,7 @@ Kernel tuning chooses among compatible implementations for that layout.
 | Module | Operations |
 | --- | --- |
 | `triton` | Shared RMS normalization, gated products, rotary embeddings, K/V packing, FP16 and BF16 attention, GEMM, fused SwiGLU, guidance, duration prediction and DACVAE synthesis |
-| `cutedsl` | FP16 projection GEMMs, Q/K normalization with RoPE and K/V writes, Snake activation, DACVAE residual blocks, fused SwiGLU and gated attention |
+| `cutedsl` | FP16 and BF16 projections, RMS normalization, RoPE and K/V writes, DACVAE synthesis, fused SwiGLU and gated attention |
 | `fa2` | PyTorch variable-length attention |
 | `fa3` | FlashAttention-3 capability probe, prefix attention, packed sequences and paged K/V |
 | `fa4` | FlashAttention-4 variable-length and paged attention on Blackwell |
@@ -27,9 +27,15 @@ tensor descriptors, or run a separate GEMM and activation or normalization.
 
 The SM12x projection schedules live under [cutedsl/sm12x](../irodori_tts/kernels/cutedsl/sm12x)
 and [triton/sm12x](../irodori_tts/kernels/triton/sm12x). Only devices with
-compute capability 12.x use the CuTe dense and QKVG projections and the
-CuTe and Triton TMA variants. This is a tuning policy. Hopper and datacenter
-Blackwell support TMA and use the FlashAttention path for the model.
+compute capability 12.x use those dense, QKVG and TMA schedules.
+
+[Hopper (SM90)](../irodori_tts/kernels/cutedsl/sm90) keeps the packed
+FlashAttention layout. For 20 heads × 64 channels, the tuner compares
+CuTe DSL key tile widths, including the output gate. FA3 is only used
+when native paged attention is unavailable.
+It also tunes modulated RMS, packed QKVG and SwiGLU without changing the
+checkpoint layout. The [H200 profile](../irodori_tts/kernels/tuning/profiles/h200.json)
+covers FP16 and BF16 at request batch sizes 1 and 8 on the 132-SM device.
 
 ## Adding a GPU profile
 
@@ -49,6 +55,21 @@ For the coverage of a bundled profile, run
 python -m irodori_tts.kernels.tuning --tune full --export ../tuning/full/my-gpu.json
 ```
 
+Sweeps default to one request. Pass one or more positive sizes to measure
+those batches in a single profile, for example to reproduce the H200 workload:
+
+```bash
+python -m irodori_tts.kernels.tuning --tune full --batch-size 1 8 --export ../tuning/full/h200.json
+```
+
+`--batch-size` counts requests before guidance expansion. A full batch-eight
+sweep measures 8, 16, 24 and 32 attention rows, with eight independent sets of
+context keys and values. Hopper measures both the packed lengths of the listed
+clips and full frame buckets when their capacities differ. For example, three
+branches of eight 60-second clips pack to 36,032 slots, not 36,096. Decoder
+sweeps stay at one clip's capacity because inference packs or splits decoding
+separately.
+
 | Workload | Quick | Full |
 | --- | --- | --- |
 | Model | FP16 with FP16 accumulation | Both FP16 accumulation settings, plus BF16 where supported |
@@ -58,9 +79,12 @@ python -m irodori_tts.kernels.tuning --tune full --export ../tuning/full/my-gpu.
 | Latent encoder and duration predictor | 128 tokens each | Multiple lengths through 1504 encoder tokens and 1024 duration tokens |
 | DACVAE | 5 seconds, default decoder accumulation | 5, 10, 15, 30 and 60 seconds, both FP16 settings and supported BF16 |
 
-The sweeps exercise shared context K/V with two key lengths to test both
-32- and 64-token alignment. Hopper and datacenter Blackwell use the FlashAttention
-path, so the sweeps skip the fused model kernels there and tune the codec.
+The sweeps exercise shared context K/V with 32- and 64-token alignment.
+On Hopper, install CuTe DSL to tune packed QKVG, SwiGLU, modulated RMS,
+paged attention and the codec, including the 768-channel residual stage.
+The full Hopper sweep uses 64, 96 and 128 context slots and adds one- and
+two-second clips to measure short upsampling stages. On datacenter Blackwell
+the sweeps only tune the codec.
 
 When an atomic split-K kernel wins a projection, both sweeps also measure
 that shape with atomics disabled. The profile uses the fastest eligible plan
@@ -71,6 +95,37 @@ and time missing candidates. An interrupted sweep can reuse completed measuremen
 on the next run. Only the selected workload is exported. Set
 `IRODORI_TUNING_CACHE` to a new SQLite path before starting for independent
 measurements. The output depends on the GPU, available libraries and timings.
+
+### Comparing Hopper kernels with CUDA libraries
+
+With CuTe DSL, FA3 and the optional `nvmath-python` bindings installed, run
+`python -m irodori_tts.kernels.tuning.hopper` on an idle Hopper GPU. This
+uses synthetic FP16 and BF16 inputs, reports warmed CUDA graph times in
+microseconds and checks the results against the binary kernels. It does
+not write a profile. The comparisons cover:
+
+- For eligible CuTe DSL tiles, the raw gate/up GEMM first, without
+  activation. Then compare fused SwiGLU against the fastest measured
+  cuBLASLt or PyTorch projection plus activation. All use FP32 accumulation
+  and rotate layer weights for short inputs.
+- Paged attention with a fused output gate versus FA3 plus a separate
+  gate, with the same query strides and page table. Compare a short three-row
+  request and four 1,504-frame rows at all three context widths.
+  Dense cuDNN SDPA is timed separately without the cost of gathering pages.
+- The first decoder stage's seven-tap convolution at dilation 9, including
+  bias and Snake, versus cuDNN with exhaustive benchmarking enabled.
+
+Use `--rows 128 192 256 384 512 640 768 --enumerate-lt` to go beyond the
+cuBLASLt heuristic list. This checks advertised tile, stage, custom option
+and CTA swizzle combinations with automatic and explicit power-of-two
+Hopper clusters up to 16 CTAs, no split K and a 32 MiB workspace. Above
+512 rows, it screens tactics with one projection per graph and remeasures
+the fastest 32 with the full graph. The five fastest raw tactics compete
+with PyTorch again with the activation included.
+
+For request latency including tokenization and decoding, use
+`profile_inference.py` with the same checkpoint, precision and duration
+on both runs. Its median excludes initial kernel compilation and tuning.
 
 ### Using a profile
 
@@ -425,7 +480,21 @@ The `qkvg` rules select a projection for v5 Small. Match on `dtype`, `m` (batch
 size times padded frame count) and `fp16_accum`.
 
 The `gemm` backend takes no parameters. It runs the selected projection
-and then the selected `qk` normalization and rotary kernel.
+and then the selected `qk` normalization and rotary kernel. For packed Hopper
+requests this means PyTorch followed by CuTe DSL normalization, rotation
+and K/V writes. The `sm90_cute` alternative fuses this work into the projection.
+Its parameters are tile M, tile N, stage count and traversal order. Order 0 walks
+rows first; order 1 walks columns first to reuse activations across output tiles.
+Both paths round the normalized heads before rotation and leave the context
+pages untouched.
+
+Hopper QKVG and SwiGLU use row-first traversal through 768 packed rows.
+For larger grids the tuner compares both orders. Without a measured choice,
+it prefers column-first once the input occupies a third of L2. When the
+input alone fills L2, the tuner drops row-first tiles. On an H200 with
+60 MiB of L2 and 2,560 bytes per input row, column-first becomes preferred
+at 8,192 rows and the only CuTe DSL order at 24,576 rows. Separate GEMMs
+remain eligible at every size.
 
 The `triton` and `triton_tma` backends normalize each 64-channel head,
 rotate the first ten heads of Q and K, and write the target K/V slots
@@ -441,6 +510,18 @@ eight lanes can normalize and rotate one head. It writes the target
 portion of the K/V cache and the compact gate directly. It requires
 FP16 accumulation and SM12x.
 
+## Packed Hopper attention and normalization
+
+`paged_attention` matches `dtype`, `batch`, `time` (query capacity per row),
+`length` (key capacity per row), `tokens` (total packed slots including
+padding) and `gated`. The `cutedsl` parameter is
+the key tile width (64, 80, 96, 112 or 128); each block processes 64 queries.
+These rules keep exact capacities because the live masks can change on replay.
+
+`modulated_rms` matches `dtype`, `rows`, `dim`, `update` and `gated`.
+The `cutedsl` parameter is the warp count (2, 4 or 5). Timings for a gated
+residual update are separate from those for normalization alone.
+
 ## DiT gate and up projections
 
 The `swiglu` rules select a complete gate/up projection and activation for
@@ -454,8 +535,15 @@ separately tuned down projection.
 | `gemm` | Empty list. Use the selected `gemm` backend followed by the activation. |
 | `triton` | Output tile width before activation, K tile, stages, row grouping |
 | `triton_tma` | Same as `triton`, with a 3D tensor descriptor for the two weight halves |
+| `sm90_cute` | Hopper CuTe DSL tile M, tile N before activation, pipeline stages, traversal order (0 rows first, 1 columns first) |
 | `cutedsl` | Tile M, tile N before activation, stages, column grouping |
 | `cutedsl_tma` | The eight TMA projection GEMM parameters, with N measured before activation |
+
+Hopper compares `sm90_cute` with PyTorch plus a separate activation.
+The CuTe DSL kernel uses 64, 128 or 192 rows and 112–224 columns per tile,
+producing half that many output columns. It uses a 64-channel K tile and
+FP32 accumulation (`fp16_accum: false`). Its `m` is the packed row count,
+including the padding sequence.
 
 The Triton kernels use 128 rows per tile. Row grouping zero traverses all
 rows of a column tile first. Grouping one visits all columns of a row tile
@@ -479,18 +567,27 @@ separate projection and activation launches.
 
 ## DACVAE residual convolutions
 
-For both `conv` and `upsample`, the tuner compares Triton tiles against
+For both `conv` and `upsample`, the tuner compares eligible tiles against
 `cudnn` with `param: []` when PyTorch has cuDNN enabled and available.
-This includes the codec sweeps on Hopper and datacenter Blackwell.
+Hopper uses `cutedsl` for aligned activations and weights. Its parameters
+are tile M and N for upsampling, plus the input channel strip for convolution.
+Upsampling compares 64 and 128 rows at 768 channels, and 128 and 192 rows
+at 384 and 192 channels. The final 96-channel stage uses a 128 × 64 tile.
+The `snake` rules select 128 or 256 threads on Hopper.
+The 192- and 768-channel convolutions at dilation 9 skip cuDNN on Hopper
+because its default direct algorithm can take longer than the rest of
+decoding.
 The cuDNN path uses channels-last 2D convolutions with a singleton height.
 Upsampling uses a transposed convolution with bias. The seven-tap and
 pointwise convolutions use a separate kernel to apply the bias and Snake
 or residual addition. The tuner includes that kernel in the timing.
-Generated ranges that select cuDNN include a Triton fallback.
+Outside Hopper, generated ranges that select cuDNN include a Triton fallback.
 
 The `decoder_residual` rule matches `dtype`, `batch`, `time`, `c`, `dilation`
-and `wide`. Both backends use `param: []`. The `conv` backend runs two
-separately tuned `conv` calls. On SM90 and newer GPUs, the
+and `wide`. The `conv` backend runs two separately tuned `conv` calls.
+Hopper's `sm90_cute` backend takes the number of output samples per tile
+(128 or 192). It keeps the 96-channel intermediate on chip. The `conv`
+and `cutedsl` backends take no parameters. On SM90 and newer GPUs, the
 [CuTe DSL kernel](../irodori_tts/kernels/cutedsl/residual.py) can process
 all 96 channels of a time tile in one block. It requires channels-last
 activations and 16-byte-aligned tensors.
